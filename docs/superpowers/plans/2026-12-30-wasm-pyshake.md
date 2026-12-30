@@ -32,6 +32,7 @@
 5. **입력은 `marshal`로 보낸다.** 인터프리터가 늘 가진 기능이라 `json` 모듈이 필요 없다. 결과는 `bytes`나 `str`이다.
 6. **독립 표본.** 전략의 `fuzz_one_input`에 `random.Random(seed).randbytes(8192)`를 주어 뽑는다. Hypothesis의 분포이며, 리스트는 짧은 쪽으로 치우친다(확인함).
 7. **유한한 입력은 전부 실행한다.** 인자를 `st.tuples`로 묶어 Hypothesis의 generate 단계로 뽑고, 멈춘 이유가 `nothing left to do`이면 모든 경우를 본 것이다(6.179.0에서 확인함. `fixed_dictionaries`는 키 순서까지 세므로 쓰지 않는다). 모든 인자의 조합이 `--exhaustive-limit`(기본 10,000) 이하면 전수로 측정하고 검사한다. 넘으면 인자마다 따로 전수를 시도해, 유한한 인자의 조합을 모두 돌면서 나머지 인자를 뽑는다.
+8. **속성 테스트와 퍼징은 같은 커버리지를 본다.** 신호는 둘이다. 일반 파이썬의 분기(`sys.monitoring`)와, 계측한 wasm에서 처음 불린 함수(`wasm-split --instrument` 프로필을 입력마다 비교). 둘 중 하나라도 새로 열면 그 입력을 남기고 변형의 씨앗으로 쓴다. 결과 비교(속성 테스트)도 이렇게 찾은 입력으로 한다. 확률 추정만은 커버리지로 고르지 않은 독립 표본으로 한다.
 
 ## Review Focus
 
@@ -264,7 +265,8 @@ def test_space_shooter_matches_python(format):   # compare.py의 기준으로 �
 **Interfaces:**
 - Consumes: `Sampler`, `encode`
 - Produces:
-  - `explore(entry: Entry, seconds: float, seed: int, saved: list[dict]) -> list[dict]`: 새 분기를 연 입력만
+  - `Coverage(reached: set[str], unreached: set[str])`. 항목은 `"py:모듈:줄:방향"`이나 `"wasm:번호"`
+  - `explore(entry: Entry, seconds: float, seed: int, saved: list[dict], wasm_coverage: Callable[[bytes], set[str]] | None) -> tuple[list[dict], Coverage]`: 새 분기나 새 wasm 함수를 연 입력만. `wasm_coverage`는 Task 7이 준다
   - `Outcome(result: bytes | str | None, error: str | None, rare: bool, full: bool)`
   - `check(entry, run: Callable[[list[bytes]], list[Outcome]], inputs, compare) -> list[Failure]`; `Failure(kwargs: dict, reason: str)`
   - `upper_bound(failures: int, trials: int) -> float`: 95% 단측 Clopper-Pearson
@@ -275,6 +277,9 @@ def test_space_shooter_matches_python(format):   # compare.py의 기준으로 �
 
 ```python
 def test_explore_reaches_nested_branch():   # if a == 3: if len(b) > 5: 두 분기를 10초 안에
+def test_explore_keeps_input_that_only_opens_a_wasm_function():  # 가짜 wasm_coverage
+def test_explore_uses_kept_inputs_as_seeds():   # 세 단계로 겹친 비교를 단계마다 이어서 연다
+def test_unreached_branches_are_listed():       # 닿을 수 없는 분기가 unreached에 있다
 def test_upper_bound_without_failures():
     assert upper_bound(0, 300) == pytest.approx(0.00994, abs=1e-4)
 def test_upper_bound_with_all_failures():
@@ -303,6 +308,7 @@ def test_corpus_round_trip():                           # float, bytes, 이모�
 - Consumes: `whole.wasm`, `bloom`, `Outcome`
 - Produces:
   - `profile(whole: Path, inputs: list[bytes], jobs: int) -> Path`
+  - `WasmCoverage(whole: Path)`; `__call__(data: bytes) -> set[str]`: 이 입력에서 처음 불린 함수. 여러 프로세스로 나눠 돌린다
   - `split(whole: Path, profile: Path, out: Path, mode: "safe" | "strip") -> Split`; `Split(moved: list[str])`
   - `files` 객체: `{instantiate(imports), compileRare(), readFull(), names()}`
   - C: `int pyshake_missing(PyObject *name)`: 필터에 있으면 JS로 예외를 던져 나간다.
@@ -313,6 +319,7 @@ def test_corpus_round_trip():                           # float, bytes, 이모�
 @pytest.mark.slow
 @pytest.mark.parametrize("case", ["getattr", "swallowed", "hasattr", "import"])
 def test_removed_python_name_reruns_with_full_code(case):  # 결과가 같고 outcome.full
+def test_wasm_coverage_reports_new_functions_once():        # math.erf를 처음 쓰는 입력에서만
 def test_unprofiled_c_function_loads_rare_and_continues(): # 결과가 같고 outcome.rare, not full
 def test_strip_mode_names_the_missing_function():          # 오류에 C 함수 또는 파이썬 이름
 def test_collector_is_not_in_the_first_file():             # "gc_collect_main" in split.moved
@@ -349,15 +356,16 @@ test("a failed download of full code is reported and retried", ...)
 
 ```python
 def test_input_that_needed_rare_code_joins_next_profile():
+def test_guided_inputs_are_compared_but_not_counted():  # 비교는 하고, 확률의 n에는 넣지 않는다
 def test_each_round_draws_new_samples():        # 확률은 되살린 뒤의 새 표본으로만 계산
 def test_wrong_result_fails_the_build():        # 종료 코드 1, 최소화한 입력이 corpus에 남는다
 def test_finite_input_is_checked_completely():  # 보고서에 "15개 입력 모두 확인", 확률 상한 없음
 def test_strip_mode_fails_when_samples_need_removed_code():
-def test_report_has_sizes_bound_and_warning():  # gzip 크기, 상한, "퍼징은 증명이 아니다", reflection 위치
+def test_report_has_sizes_bound_and_warning():  # gzip 크기, 상한, 커버리지와 닿지 못한 분기, "퍼징은 증명이 아니다", reflection 위치
 ```
 
 - [ ] **Step 2:** `uv run pytest tests/test_build.py tests/test_report.py -v` → 실패.
-- [ ] **Step 3:** 구현한다. 입력이 유한하면 전수를 측정하고 전수를 검사하며, 한 바퀴로 끝난다. 아니면 한 바퀴는 측정(저장한 입력 + `covering` 결과 + `explore` 결과 + 독립 표본) → 나누기 → 새 시드의 독립 표본으로 검사다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 다시 나누기만 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
+- [ ] **Step 3:** 구현한다. 입력이 유한하면 전수를 측정하고 전수를 검사하며, 한 바퀴로 끝난다. 아니면 한 바퀴는 측정(저장한 입력 + `covering` 결과 + `explore` 결과 + 독립 표본) → 나누기 → `explore`가 새 시드로 찾은 입력과 새 시드의 독립 표본으로 검사다. 확률은 독립 표본으로만 센다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 다시 나누기만 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
 - [ ] **Step 4:** 실행 → 통과. `examples/hello`를 실제로 빌드해 끝까지 도는지 본다.
 - [ ] **Step 5:** README에 사용법, 두 모드, 제한(상태에 기대지 않는 진입 함수, JS 정수, 반사 코드, `None`이 되는 docstring, 증명이 아님)을 적는다. CI는 빠른 테스트만 돌린다. 커밋 `Add the build command and its report`.
 
