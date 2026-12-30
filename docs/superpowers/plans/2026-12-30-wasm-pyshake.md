@@ -31,6 +31,7 @@
 4. **C 이름 테이블을 줄이지 않는다.** 없는 이름은 조용히 `AttributeError`가 되어 원칙을 어긴다. 테이블만 참조하는 함수는 측정이 `rare.wasm`으로 옮긴다. 설계 문서의 "이름을 뺀다"를 이것으로 바꾼다.
 5. **입력은 `marshal`로 보낸다.** 인터프리터가 늘 가진 기능이라 `json` 모듈이 필요 없다. 결과는 `bytes`나 `str`이다.
 6. **독립 표본.** 전략의 `fuzz_one_input`에 `random.Random(seed).randbytes(8192)`를 주어 뽑는다. Hypothesis의 분포이며, 리스트는 짧은 쪽으로 치우친다(확인함).
+7. **유한한 입력은 전부 실행한다.** 인자를 `st.tuples`로 묶어 Hypothesis의 generate 단계로 뽑고, 멈춘 이유가 `nothing left to do`이면 모든 경우를 본 것이다(6.179.0에서 확인함. `fixed_dictionaries`는 키 순서까지 세므로 쓰지 않는다). 모든 인자의 조합이 `--exhaustive-limit`(기본 10,000) 이하면 전수로 측정하고 검사한다. 넘으면 인자마다 따로 전수를 시도해, 유한한 인자의 조합을 모두 돌면서 나머지 인자를 뽑는다.
 
 ## Review Focus
 
@@ -107,7 +108,7 @@ examples/space_shooter/   gh-space-shooter 어댑터
 - Produces:
   - `entry(**strategies: SearchStrategy) -> Callable[[F], F]`: 함수를 그대로 돌려주고 `__wasm_pyshake__`에 전략을 붙인다.
   - `load_entry(target: str, paths: list[Path]) -> Entry`; `Entry(module: str, name: str, function: Callable, strategies: dict)`
-  - `Sampler(entry: Entry)`; `.from_bytes(data: bytes) -> dict | None`; `.independent(seed: int) -> Iterator[dict]`
+  - `Sampler(entry: Entry)`; `.from_bytes(data: bytes) -> dict | None`; `.independent(seed: int) -> Iterator[dict]`; `.exhaustive(limit: int) -> list[dict] | None`(전부 못 보면 None); `.covering(limit: int, seed: int) -> list[dict]`(유한한 인자의 모든 조합, 나머지는 뽑음)
   - `encode(kwargs: dict) -> bytes` (`marshal.dumps(kwargs, 2)`), `decode(data: bytes) -> dict`
 
 - [ ] **Step 1: 실패하는 테스트**
@@ -127,6 +128,21 @@ def test_load_entry_explains_missing_decorator(tmp_path):
 def test_independent_samples_repeat_for_a_seed_and_differ_between_seeds():
     take = lambda seed: list(islice(Sampler(ENTRY).independent(seed), 20))
     assert take(1) == take(1) != take(2)
+
+@pytest.mark.parametrize("strategies, count", [
+    ({"f": st.sampled_from("abc"), "n": st.integers(0, 4)}, 15),
+    ({"x": st.none() | st.integers(0, 99), "b": st.booleans()}, 202),
+    ({"x": st.lists(st.integers(0, 3), max_size=3)}, 85),
+    ({"x": st.integers(0, 99).filter(lambda x: x % 2 == 0)}, 50),
+    ({"x": st.integers(0, 9) | st.integers(5, 14)}, 15),
+])
+def test_exhaustive_lists_every_input_once(strategies, count): ...
+
+def test_exhaustive_gives_up_on_unbounded_or_large_input():
+    # st.integers()와, 한도 1,000에서 st.integers(0, 1000)은 None
+
+def test_covering_has_every_combination_of_finite_arguments():
+    # 형식 3개 x 방식 3개 x st.text(): 9조합이 모두 있다
 
 def test_encode_rejects_what_marshal_cannot_carry():
     with pytest.raises(TypeError, match="Path"):
@@ -327,7 +343,7 @@ test("a failed download of full code is reported and retried", ...)
 
 **Interfaces:**
 - Consumes: 앞의 모든 단계
-- Produces: `wasm-pyshake build MODULE:FUNCTION --path DIR --package NAME --out DIR [--mode safe|strip] [--fuzz-seconds 60] [--samples 300] [--rounds 5] [--corpus DIR]`
+- Produces: `wasm-pyshake build MODULE:FUNCTION --path DIR --package NAME --out DIR [--mode safe|strip] [--fuzz-seconds 60] [--samples 300] [--exhaustive-limit 10000] [--rounds 5] [--corpus DIR]`
 
 - [ ] **Step 1: 실패하는 테스트.** 빌드 단계는 가짜로 바꿔 반복만 시험한다.
 
@@ -335,12 +351,13 @@ test("a failed download of full code is reported and retried", ...)
 def test_input_that_needed_rare_code_joins_next_profile():
 def test_each_round_draws_new_samples():        # 확률은 되살린 뒤의 새 표본으로만 계산
 def test_wrong_result_fails_the_build():        # 종료 코드 1, 최소화한 입력이 corpus에 남는다
+def test_finite_input_is_checked_completely():  # 보고서에 "15개 입력 모두 확인", 확률 상한 없음
 def test_strip_mode_fails_when_samples_need_removed_code():
 def test_report_has_sizes_bound_and_warning():  # gzip 크기, 상한, "퍼징은 증명이 아니다", reflection 위치
 ```
 
 - [ ] **Step 2:** `uv run pytest tests/test_build.py tests/test_report.py -v` → 실패.
-- [ ] **Step 3:** 구현한다. 한 바퀴는 측정(저장한 입력 + `explore` 결과 + 독립 표본) → 나누기 → 새 시드의 독립 표본으로 검사다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 다시 나누기만 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
+- [ ] **Step 3:** 구현한다. 입력이 유한하면 전수를 측정하고 전수를 검사하며, 한 바퀴로 끝난다. 아니면 한 바퀴는 측정(저장한 입력 + `covering` 결과 + `explore` 결과 + 독립 표본) → 나누기 → 새 시드의 독립 표본으로 검사다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 다시 나누기만 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
 - [ ] **Step 4:** 실행 → 통과. `examples/hello`를 실제로 빌드해 끝까지 도는지 본다.
 - [ ] **Step 5:** README에 사용법, 두 모드, 제한(상태에 기대지 않는 진입 함수, JS 정수, 반사 코드, `None`이 되는 docstring, 증명이 아님)을 적는다. CI는 빠른 테스트만 돌린다. 커밋 `Add the build command and its report`.
 
