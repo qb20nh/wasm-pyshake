@@ -34,6 +34,7 @@ class Small(Protocol):
     def measure(self) -> list[Outcome]: ...
     def write(self, insurance: int, mode: str) -> None: ...
     def run(self, inputs: list[dict], full: bool) -> list[Outcome]: ...
+    def run_whole(self, inputs: list[dict]) -> list[Outcome]: ...
 
 
 @dataclass
@@ -173,6 +174,14 @@ def stop_with(entry: Entry, small: Small, kwargs: dict, settings: Settings) -> N
     settings.corpus.add(simple)
     text = str(simple)
     text = text if len(text) < 500 else f"{text[:500]}... ({len(encode(simple))} bytes)"
-    sys.exit(f"Wrong result for {text}\n  {problem}\nThe input is saved in {settings.corpus.folder}")
+    message = f"Wrong result for {text}\n  {problem}\nThe input is saved in {settings.corpus.folder}"
+    (whole,) = small.run_whole([simple])
+    if mismatch(whole, expected(entry, simple), settings.same):
+        message += (
+            "\nNothing that was left out is the reason: Python with all its code gives this result in "
+            "WebAssembly too. It has 32-bit numbers inside, so the order of a set and the last digit "
+            "of some math functions can differ. Sort what comes from a set, or round such numbers."
+        )
+    sys.exit(message)
 
 

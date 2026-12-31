@@ -181,6 +181,10 @@ class SmallBuild:
     def run(self, inputs: list[dict], full: bool) -> list[Outcome]:
         return run(self.folder, SMALL, inputs, full=FULL if full else None).outcomes
 
+    def run_whole(self, inputs: list[dict]) -> list[Outcome]:
+        """The same with everything that there is, before anything was left out."""
+        return run(self.folder, ("whole.wasm", "full.bin"), inputs).outcomes
+
     def _optimise(self, source: str, target: str, *level: str) -> None:
         paths = [self.folder / source, "-o", self.folder / target]
         self.toolchain.run("wasm-opt", *OPTIMISE, *level, *paths, log="wasm-opt")

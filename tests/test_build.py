@@ -36,6 +36,12 @@ class FakeSmall:
         ]
 
 
+    whole = "right"
+
+    def run_whole(self, inputs):
+        return [Outcome("wrong" if self.whole == "wrong" else str(k["x"])) for k in inputs]
+
+
 def entry(**strategies):
     return Entry("app", "run", lambda x, **_: str(x), strategies)
 
@@ -108,3 +114,14 @@ def test_inputs_with_new_blocks_are_varied_further(tmp_path):
     small = FakeSmall(need=lambda k: 0, new_blocks=lambda k: int(k["x"] % 1000 == 5))
     result = improve(entry(x=st.integers(0, 10**6)), small, settings(tmp_path, seconds=0.5))
     assert result.guided > 0
+
+
+def test_a_difference_between_platforms_is_explained(tmp_path):
+    small = FakeSmall(need=lambda k: 0, wrong=lambda k: k["x"] > 1000)
+    small.whole = "wrong"
+    with pytest.raises(SystemExit, match="order of a set"):
+        improve(entry(x=st.integers(0, 10**9)), small, settings(tmp_path))
+    small = FakeSmall(need=lambda k: 0, wrong=lambda k: k["x"] > 1000)
+    with pytest.raises(SystemExit) as caught:
+        improve(entry(x=st.integers(0, 10**9)), small, settings(tmp_path))
+    assert "order of a set" not in str(caught.value)
