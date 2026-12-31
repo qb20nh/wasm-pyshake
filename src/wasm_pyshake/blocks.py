@@ -27,7 +27,17 @@ def strip(wasm: Path, marks: bytes, out: Path) -> None:
         node("strip", wasm, path, out)
 
 
-def _numbers(mode: str, wasm: Path) -> list[int]:
+def prune(wasm: Path) -> None:
+    """Leave functions out of the file that only stop the program."""
+    node("prune", wasm, wasm)
+
+
+def stops(wasm: Path) -> dict[str, int]:
+    """How many ``functions`` only stop the program, and how many ``slots`` ``of`` the function table have one."""
+    return _numbers("stops", wasm)
+
+
+def _numbers(mode: str, wasm: Path) -> list[int] | dict[str, int]:
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder, "numbers")
         node(mode, wasm, path)

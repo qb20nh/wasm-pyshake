@@ -253,7 +253,7 @@ def exact(toolchain, tmp_path_factory):
 
 def test_an_exact_build_has_no_unused_code_and_data(exact):
     found = exact.audit()
-    assert (found.unused_blocks, found.unused_data, found.missing) == (0, 0, 0)
+    assert (found.unused_blocks, found.unused_data, found.missing, found.unused_table, found.stops) == (0,) * 5
     assert found.blocks > 1000 and found.data > 1000
 
 

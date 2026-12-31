@@ -16,6 +16,9 @@ import { pathToFileURL } from "node:url";
 const CODE = 10;
 const MEMORY = 5;
 const EXPORT = 7;
+const FUNCTIONS = 3;
+const START = 8;
+const ELEMENTS = 9;
 const PAGE = 65536;
 
 export const leb = (value) => {
@@ -348,11 +351,146 @@ export function constants(wasm) {
   return [...numbers].sort((a, b) => a - b);
 }
 
+/**
+ * The numbers of all functions that do nothing but stop the program, and those of them
+ * that can go. JavaScript asks for the exported ones by name, so they have to be there.
+ */
+function onlyStop(wasm) {
+  const found = new Set();
+  let index = countFunctions(wasm);
+  mapSections(wasm, (id, body) => {
+    if (id === CODE) {
+      const reader = new Reader(body);
+      const count = reader.unsigned();
+      index -= count;
+      for (let i = 0; i < count; i++) {
+        const size = reader.unsigned();
+        const end = reader.position + size;
+        for (let locals = reader.unsigned(); locals--; ) reader.skip(2);
+        if (body[reader.position] === 0x00) found.add(index + i);
+        reader.position = end;
+      }
+    }
+  });
+  const gone = new Set(found);
+  eachExport(wasm, (kind, number) => void (kind === 0 && gone.delete(number)));
+  return { stopping: found, gone };
+}
+
+function eachExport(wasm, visit) {
+  mapSections(wasm, (id, body) => {
+    if (id !== EXPORT) return;
+    const reader = new Reader(body);
+    for (let count = reader.unsigned(); count--; ) {
+      const size = reader.unsigned();
+      reader.position += size;
+      const kind = body[reader.position++];
+      visit(kind, reader.unsigned());
+    }
+  });
+}
+
+/** The function in each slot of the table that has one. */
+function readTable(body) {
+  const reader = new Reader(body);
+  const slots = [];
+  for (let count = reader.unsigned(); count--; ) {
+    if (reader.unsigned() !== 0 || body[reader.position++] !== 0x41) throw new Error("Expected functions at a fixed place in the table");
+    let slot = Number(reader.signed());
+    reader.position++;
+    for (let size = reader.unsigned(); size--; ) slots.push([slot++, reader.unsigned()]);
+  }
+  return slots;
+}
+
+/** How many functions only stop the program, and how many slots ``of`` the table have one. */
+export function stops(wasm) {
+  const { stopping, gone } = onlyStop(wasm);
+  let slots = 0, table = 0;
+  mapSections(wasm, (id, body) => {
+    if (id !== ELEMENTS) return;
+    const all = readTable(body);
+    table = all.length;
+    slots = all.filter(([, index]) => stopping.has(index)).length;
+  });
+  return { functions: gone.size, slots, of: table };
+}
+
+/** Leaves out functions that only stop the program. An empty slot of the table stops it too. */
+export function prune(wasm) {
+  const { stopping, gone } = onlyStop(wasm);
+  const total = countFunctions(wasm);
+  const numbers = [];
+  for (let i = 0, next = 0; i < total; i++) numbers.push(gone.has(i) ? null : next++);
+  const without = (body, first, item) => {
+    const reader = new Reader(body);
+    const kept = [];
+    const count = reader.unsigned();
+    for (let i = 0; i < count; i++) {
+      const start = reader.position;
+      item(reader);
+      if (!gone.has(first + i)) kept.push(body.subarray(start, reader.position));
+    }
+    return Buffer.concat([leb(kept.length), ...kept]);
+  };
+  const call = (code, reader, start) => {
+    if (![0x10, 0x12, 0xd2].includes(code)) return null; // call, return_call, ref.func
+    const operand = new Reader(reader.bytes);
+    operand.position = start + 1;
+    const number = numbers[operand.unsigned()];
+    return { instead: number === null ? Buffer.of(0x00) : Buffer.from([code, ...leb(number)]) };
+  };
+  return mapSections(wasm, (id, body) => {
+    if (id === 0) return body.subarray(1, 1 + body[0]).toString() === "name" ? null : body;
+    if (id === FUNCTIONS) return without(body, total - new Reader(body).unsigned(), (reader) => reader.unsigned());
+    if (id === CODE) {
+      const rest = without(body, total - new Reader(body).unsigned(), (reader) => {
+        const size = reader.unsigned();
+        reader.position += size;
+      });
+      return mapInstructions(rest, call);
+    }
+    if (id === START) return leb(numbers[new Reader(body).unsigned()]);
+    if (id === EXPORT) {
+      const reader = new Reader(body);
+      const parts = [leb(reader.unsigned())];
+      while (reader.position < body.length) {
+        const start = reader.position;
+        const size = reader.unsigned();
+        reader.position += size;
+        const kind = body[reader.position++];
+        parts.push(body.subarray(start, reader.position));
+        const number = reader.unsigned();
+        parts.push(leb(kind === 0 ? numbers[number] : number));
+      }
+      return Buffer.concat(parts);
+    }
+    if (id === ELEMENTS) {
+      const runs = [];
+      for (const [slot, index] of readTable(body)) {
+        if (stopping.has(index)) continue;
+        const last = runs.at(-1);
+        if (last && last.start + last.functions.length === slot) last.functions.push(numbers[index]);
+        else runs.push({ start: slot, functions: [numbers[index]] });
+      }
+      return Buffer.concat([
+        leb(runs.length),
+        ...runs.map(({ start, functions }) =>
+          Buffer.from([0, 0x41, ...signed(start), 0x0b, ...leb(functions.length), ...functions.flatMap((number) => [...leb(number)])]),
+        ),
+      ]);
+    }
+    return body;
+  });
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [mode, input, ...rest] = process.argv.slice(2);
   const wasm = readFileSync(input);
   if (mode === "instrument") writeFileSync(rest[0], instrument(wasm));
   else if (mode === "strip") writeFileSync(rest[1], strip(wasm, readFileSync(rest[0])));
+  else if (mode === "prune") writeFileSync(rest[0], prune(wasm));
+  else if (mode === "stops") writeFileSync(rest[0], JSON.stringify(stops(wasm)));
   else if (mode === "owners") writeFileSync(rest[0], JSON.stringify(owners(wasm)));
   else if (mode === "filled") writeFileSync(rest[0], JSON.stringify(filled(wasm)));
   else if (mode === "constants") writeFileSync(rest[0], JSON.stringify(constants(wasm)));

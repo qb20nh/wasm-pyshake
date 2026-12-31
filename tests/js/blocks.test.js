@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { constants, instrument, owners, strip } from "../../src/wasm_pyshake/blocks.js";
+import { constants, countFunctions, instrument, owners, prune, stops, strip } from "../../src/wasm_pyshake/blocks.js";
 import { assemble, skip } from "./assemble.js";
 
 const start = (wasm) => new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
@@ -89,4 +89,33 @@ test("C++ exceptions can be read, marked and stripped", { skip }, () => {
   assert.equal(marked.f(0), 1);
   const small = strip(wasm, new Uint8Array(marked.cov.buffer).slice(0, owners(wasm).length));
   assert.equal(run(small).f(2), 7);
+});
+
+test("functions that only stop leave the table and the file", { skip }, () => {
+  const wasm = assemble(`(module (type $t (func (result i32))) (table 9 funcref) (memory 1)
+    (func $gone (result i32) (local i64) (unreachable))
+    (func $one (result i32) (i32.const 1))
+    (func $also (param i32) (unreachable))
+    (func $two (result i32) (call $one) (i32.const 1) (i32.add))
+    (elem (i32.const 1) $gone $one $gone $gone $two $also $one $known)
+    (func $known (export "known") (unreachable))
+    (func (export "at") (param i32) (result i32) (call_indirect (type $t) (local.get 0)))
+    (func (export "direct") (param i32) (result i32) (if (local.get 0) (then (call $also (i32.const 5)))) (call $two)))`);
+  const before = new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports;
+  const small = prune(wasm);
+  const after = new WebAssembly.Instance(new WebAssembly.Module(small)).exports;
+  const attempt = (call) => {
+    try {
+      return call();
+    } catch (error) {
+      assert.ok(error instanceof WebAssembly.RuntimeError);
+      return "stops";
+    }
+  };
+  for (let i = 0; i < 10; i++) assert.equal(attempt(() => after.at(i)), attempt(() => before.at(i)));
+  for (const i of [0, 1]) assert.equal(attempt(() => after.direct(i)), attempt(() => before.direct(i)));
+  assert.throws(() => after.known(), WebAssembly.RuntimeError);
+  assert.deepEqual(stops(wasm), { functions: 2, slots: 5, of: 8 });
+  assert.deepEqual(stops(small), { functions: 0, slots: 0, of: 3 });
+  assert.equal(countFunctions(small), countFunctions(wasm) - 2);
 });

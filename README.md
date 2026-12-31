@@ -46,7 +46,7 @@ await python.call({ name: "ab", times: 2 }); // "abab"
 
 | 옵션 | 뜻 |
 |---|---|
-| `--package PIL` | 쓰는 패키지. C 코드가 있는 패키지는 `recipes/`에 빌드 방법이 있어야 합니다. 지금은 Pillow(`PIL`), NumPy(`numpy`), SciPy(`scipy`), scikit-learn(`sklearn`), Matplotlib(`matplotlib`)이 있습니다. NumPy를 뺀 나머지 과학 패키지는 아직 시험 중입니다. |
+| `--package PIL` | 쓰는 패키지. C 코드가 있는 패키지는 `recipes/`에 빌드 방법이 있어야 합니다. 지금은 Pillow(`PIL`), NumPy(`numpy`), SciPy(`scipy`), scikit-learn(`sklearn`), Matplotlib(`matplotlib`), OpenCV(`cv2`, 신경망·카메라·창 제외)가 있습니다. |
 | `--mode strip` | 전체 빌드를 만들지 않습니다. 뺀 코드에 닿으면 그 이름을 알리는 오류가 납니다. |
 | `--exact` | 측정한 입력이 쓰지 않은 코드와 데이터를 **모두** 뺍니다. 더 작지만 더 느리고, 전체 빌드가 필요한 호출이 늘 수 있습니다. 아래를 보세요. |
 | `--browser webp` | Pillow의 WebP 저장을 브라우저가 대신합니다. 훨씬 빠르지만 애니메이션 파일이 커지고 픽셀이 조금 다를 수 있습니다. WebP를 저장할 수 없는 브라우저는 전체 빌드를 받습니다. |
@@ -62,15 +62,16 @@ await python.call({ name: "ab", times: 2 }); // "abab"
 
 빠진 데이터는 0으로 읽혀 조용히 틀린 결과를 낼 수 있습니다. 그래서 메모리를 읽는 모든 명령이 먼저 그 바이트가 있는지 확인하고, 없으면 멈춰 전체 빌드로 다시 계산합니다. 이 확인 때문에 느려집니다.
 
-모든 빌드는 끝나면 완성된 파일을 측정한 입력으로 다시 실행해서, 한 번도 실행되지 않은 블록과 한 번도 읽히지 않은 바이트를 셉니다. `report.txt`에 나옵니다.
+모든 빌드는 끝나면 완성된 파일을 측정한 입력으로 다시 실행해서, 한 번도 실행되지 않은 블록과 한 번도 읽히지 않은 바이트, 그리고 아무 일도 하지 않는 함수를 셉니다. `report.txt`에 나옵니다.
 
 ```
 Of runtime.wasm, 0 of 63,333 blocks of code never ran, and 0 of 153,906 bytes of data were never read.
+0 of 2,956 entries of the function table and 0 functions only stop the program.
 ```
 
 아무 유니코드 글자나 받는 프로그램에는 맞지 않을 수 있습니다. 파이썬의 글자 표에는 글자마다 항목이 있어서, 측정에 없던 글자가 오면 전체 빌드가 필요합니다. 빌드는 U+024F까지의 글자를 모두 넣어 봅니다. 그 밖의 글자가 흔하면 기본 빌드를 쓰거나 `--corpus`에 실제 글을 넣으세요.
 
-세지 않는 것: 뺀 코드 자리에 남은 `unreachable` 한 바이트, 값이 0인 데이터(파일에 들어가지 않습니다), 함수 표와 형식 선언. 측정한 입력 기준이므로, 다른 입력이 무엇을 쓸지는 말해 주지 않습니다.
+세지 않는 것: 뺀 코드 자리에 남은 `unreachable` 한 바이트, 값이 0인 데이터(파일에 들어가지 않습니다), 형식 선언, JavaScript가 이름으로 찾는 함수 세 개 안팎의 빈 껍데기. 측정한 입력 기준이므로, 다른 입력이 무엇을 쓸지는 말해 주지 않습니다.
 
 ## 지켜야 할 것
 

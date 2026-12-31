@@ -254,6 +254,7 @@ class SmallBuild:
             ran, found = marks(folder, "runtime.wasm", "app.bin", self.inputs)
             self._expect_same(found.outcomes)
             self._strip("runtime.wasm", ran)
+            blocks.prune(folder / "stripped.wasm")
             # The optimiser moves and joins blocks, so the last pass goes without it.
             if number < PASSES - 1:
                 self._optimise("stripped.wasm", "runtime.wasm", "-Oz")

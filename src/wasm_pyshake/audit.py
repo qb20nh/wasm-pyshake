@@ -22,6 +22,9 @@ class Audit:
         unused_blocks: how many of them no call ran
         data: how many bytes of data there are, without zeros
         unused_data: how many of them no call read
+        table: how many functions there are in the table for calls by number
+        unused_table: how many of them only stop the program
+        stops: how many functions of the file only stop the program
         missing: how many calls needed the full build
     """
 
@@ -30,11 +33,15 @@ class Audit:
     data: int
     unused_data: int
     missing: int
+    table: int = 0
+    unused_table: int = 0
+    stops: int = 0
 
     def __str__(self) -> str:
         return (
             f"{self.unused_blocks:,} of {self.blocks:,} blocks of code never ran, and "
-            f"{self.unused_data:,} of {self.data:,} bytes of data were never read"
+            f"{self.unused_data:,} of {self.data:,} bytes of data were never read. "
+            f"{self.unused_table:,} of {self.table:,} entries of the function table and {self.stops:,} functions only stop the program"
         )
 
 
@@ -71,10 +78,14 @@ def audit(folder: Path, wasm: str, app: str, inputs: list[dict]) -> Audit:
     ran, found = marks(folder, wasm, app, inputs)
     used, _ = notes(folder, wasm, app, inputs)
     data = memory((folder / wasm).read_bytes())
+    stops = blocks.stops(folder / wasm)
     return Audit(
         blocks=sum(filled),
         unused_blocks=sum(1 for full, mark in zip(filled, ran) if full and not mark),
         data=sum(1 for value in data if value),
         unused_data=sum(1 for value, note in zip(data, used, strict=True) if value and note != READ),
         missing=sum(outcome.missing is not None for outcome in found.outcomes),
+        table=stops["of"],
+        unused_table=stops["slots"],
+        stops=stops["functions"],
     )
