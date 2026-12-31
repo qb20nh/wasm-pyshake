@@ -12,12 +12,20 @@ def test_bloom_has_every_removed_name():
     assert len(names) > 1000
     made = bloom(names)
     assert all(bloom_has(made, name) for name in names)
-    assert len(made) <= 4 + len(names) * 10 // 8 + 1
+    assert len(made) <= 8 + len(names) * 10 // 8 + 1
 
 
 def test_bloom_false_positives_below_two_percent():
     made = bloom({f"name_{i}" for i in range(3000)})
     assert sum(bloom_has(made, f"other_{i}") for i in range(10_000)) < 200
+
+
+def test_bloom_avoids_names_that_are_absent_anyway():
+    names, absent = {f"name_{i}" for i in range(1000)}, {f"other_{i}" for i in range(150)}
+    assert any(bloom_has(bloom(names), name) for name in absent)
+    made = bloom(names, absent)
+    assert all(bloom_has(made, name) for name in names)
+    assert not any(bloom_has(made, name) for name in absent)
 
 
 def test_empty_bloom_has_nothing():

@@ -1,0 +1,102 @@
+// Calls the entry function of a program that wasm-pyshake built.
+import { encode } from "./marshal.js";
+import { MissingCode, PythonError, startInstance } from "./instance.js";
+
+export { MissingCode, PythonError };
+
+/**
+ * @typedef {{wasm: WebAssembly.Module, app: Uint8Array}} Build
+ * @param {object} options
+ * @param options.createModule the default export of runtime.mjs
+ * @param {() => Promise<Build>} options.small loads runtime.wasm and app.bin
+ * @param {() => Promise<Build>} [options.full] loads full.wasm and full.bin. This
+ *   happens only when a call needs code that the small build left out. The call
+ *   then runs again from its start. Without it, such a call fails.
+ */
+export function createPython({ createModule, small, full }) {
+  const load = async (build, name) => {
+    try {
+      return await build();
+    } catch (cause) {
+      throw new Error(`Could not load the ${name} build: ${cause.message}`, { cause });
+    }
+  };
+  const keep = (build, name) => {
+    let files;
+    let instance;
+    return {
+      async call(data) {
+        // After a failure, the next call tries again.
+        files ??= await load(build, name);
+        instance ??= await startInstance(createModule, files.wasm, files.app);
+        try {
+          return instance.call(data);
+        } catch (error) {
+          // Python can go on after an exception, but not after a sudden stop.
+          if (!(error instanceof PythonError)) instance = undefined;
+          throw error;
+        } finally {
+          // Tidy up when nobody waits.
+          const done = instance;
+          setTimeout(() => done?.reset());
+        }
+      },
+    };
+  };
+  const builds = { small: keep(small, "small"), full: full && keep(full, "full") };
+  let current = builds.small;
+  let queue = Promise.resolve();
+
+  const run = async (data) => {
+    if (current === builds.small) {
+      try {
+        return { ...(await current.call(data)), full: false };
+      } catch (error) {
+        if (!(error instanceof MissingCode) || !builds.full) throw error;
+      }
+    }
+    const result = await builds.full.call(data);
+    current = builds.full; // It is here now, and has everything.
+    return { ...result, full: true };
+  };
+  /** @param data arguments in marshal format */
+  const callRaw = (data) => {
+    const result = queue.then(() => run(data));
+    queue = result.catch(() => {});
+    return result;
+  };
+  return {
+    callRaw,
+    /**
+     * @param kwargs an object with the arguments of the entry function
+     * @returns {Promise<string | Uint8Array>} what it returned
+     */
+    async call(kwargs) {
+      const { text, bytes } = await callRaw(encode(kwargs));
+      return text ? new TextDecoder().decode(bytes) : bytes;
+    },
+  };
+}
+
+/** Load a build from the folder at ``base``, a URL, in a browser. */
+export async function loadPython(base, { full = true } = {}) {
+  const url = (name) => new URL(name, base);
+  const get = async (name) => {
+    const response = await fetch(url(name));
+    if (!response.ok) throw new Error(`${name}: ${response.status}`);
+    return response;
+  };
+  const load = (wasm, app) => async () => {
+    const [module, code] = await Promise.all([
+      WebAssembly.compileStreaming(get(wasm)),
+      get(app).then((response) => response.arrayBuffer()),
+    ]);
+    return { wasm: module, app: new Uint8Array(code) };
+  };
+  const { default: createModule } = await import(url("runtime.mjs"));
+  return createPython({
+    createModule,
+    small: load("runtime.wasm", "app.bin"),
+    full: full ? load("full.wasm", "full.bin") : undefined,
+  });
+}

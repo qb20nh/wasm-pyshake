@@ -11,11 +11,21 @@ that the running program can notice when it asks for one.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from collections import defaultdict
+from collections.abc import Set
 from dataclasses import dataclass, field
 
-from wasm_pyshake.simplify import FUNCTIONS, SCOPES, Options, own_nodes, simplify
+from wasm_pyshake.simplify import (
+    FUNCTIONS,
+    SCOPES,
+    Options,
+    own_nodes,
+    parse_statements,
+    place,
+    simplify,
+)
 
 # The start of importlib, which the interpreter holds itself.
 IMPORTLIB = "_frozen_importlib"
@@ -30,6 +40,11 @@ MODULE_ALIASES = {"collections.abc": "_collections_abc", "os.path": "posixpath"}
 REFLECTION = {"vars", "dir", "globals", "locals"}
 # Functions of ``dataclasses`` that read more than an expanded class has.
 FIELD_READERS = {"fields", "asdict", "astuple", "replace", "is_dataclass"}
+# What a call to a function that was left out does. main.c defines it.
+LEFT_OUT = "__left_out__"
+# A function: its module, its name without the class, and its first line. The
+# compiler merges equal functions of a module, so it can give a wrong class.
+Function = tuple[str, str, int]
 ANNOTATION_READERS = {"get_type_hints", "get_annotations", "signature", "Signature"}
 
 
@@ -63,6 +78,8 @@ def shake(
     sources: dict[str, str],
     packages: set[str],
     c_modules: dict[str, set[str] | None],
+    c_names: Set[str] = frozenset(),
+    ran: Set[Function] | None = None,
 ) -> Shaken:
     """Keep what ``roots``, pairs of a module and a name, need.
 
@@ -71,10 +88,15 @@ def shake(
         packages: names of the modules that are packages
         c_modules: names defined by each module built into the interpreter,
             or None if they are not known
+        c_names: names and modules that C code looks up by itself
+        ran: if given, all other functions lose their bodies
     """
     options = Options()
     while True:
-        shaker = Shaker(sources, packages, c_modules, options)
+        shaker = Shaker(sources, packages, c_modules, options, ran)
+        for name in c_names:
+            shaker.use_attribute(name)
+            shaker.pass_module(name)
         shaker.run([*roots, *START_UP])
         needed = shaker.options_needed()
         if needed == options:
@@ -92,12 +114,13 @@ def shake(
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
-    def __init__(self, sources, packages, c_modules, options: Options):
+    def __init__(self, sources, packages, c_modules, options: Options, ran):
         super().__init__()
         self.sources = sources
         self.packages = packages
         self.c_modules = c_modules
         self.options = options
+        self.ran = ran
 
     def __contains__(self, name: object) -> bool:
         return name in self.sources
@@ -108,9 +131,46 @@ class Modules(dict[str, Module]):
     def __missing__(self, name: str) -> Module:
         tree = simplify(self.sources[name], self.options)
         resolve_c_modules(tree, self.c_modules, self.sources)
+        if self.ran is not None and name != IMPORTLIB:
+            empty_unused(tree, name, self.ran)
         module = self[name] = Module(name, name in self.packages, split_imports(tree))
         index(module, module.tree.body)
+        if not is_standard(name):
+            module.always += imports_for_effect(module, self.sources[name])
         return module
+
+
+def empty_unused(tree: ast.Module, module: str, ran: Set[Function]) -> None:
+    """Take out the body of every function that did not run."""
+    for node in ast.walk(tree):
+        if not isinstance(node, FUNCTIONS):
+            continue
+        line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        # Making a generator or a coroutine does not count as running it.
+        starts_later = isinstance(node, ast.AsyncFunctionDef) or any(
+            isinstance(item, (ast.Yield, ast.YieldFrom)) for item in own_nodes(node.body)
+        )
+        if (module, node.name, line) not in ran and not starts_later:
+            node.body = place(parse_statements(f"{LEFT_OUT}()"), node)
+
+
+def imports_for_effect(module: Module, source: str) -> list[ast.stmt]:
+    """Imports of names that the module never mentions: only running them matters."""
+    mentioned = {node.id for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Name)}
+    mentioned |= {
+        node.value
+        for item in module.scope.get("__all__", [])
+        for node in ast.walk(item)
+        if isinstance(node, ast.Constant)
+    }
+    # A package offers the names that it imports to others.
+    return [
+        item
+        for name, items in module.scope.items()
+        for item in items
+        if isinstance(item, ast.Import if module.is_package else (ast.Import, ast.ImportFrom))
+        and name not in mentioned
+    ]
 
 
 def is_dunder(name: str) -> bool:
@@ -264,8 +324,8 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 
 
 class Shaker:
-    def __init__(self, sources, packages, c_modules, options: Options):
-        self.modules = Modules(sources, packages, c_modules, options)
+    def __init__(self, sources, packages, c_modules, options: Options, ran):
+        self.modules = Modules(sources, packages, c_modules, options, ran)
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -273,6 +333,8 @@ class Shaker:
         self.attributes: set[str] = set()
         # Methods waiting for someone to use their name.
         self.waiting: dict[str, list] = defaultdict(list)
+        # Modules that are passed around as values, so any name can be read from them.
+        self.passed: set[str] = set()
         self.queue: list = []
         self.missing: set[str] = set()  # imports of modules that are not in sources
         self.reflection: set[tuple[str, int, str]] = set()
@@ -317,6 +379,8 @@ class Shaker:
         self.reasons[name] = self.current
         for item in module.always:
             self._keep(item, module)
+        if name in self.passed:
+            self._use_passed(module)
 
     def use_name(self, module: Module, name: str) -> None:
         self.use_module(module.name)
@@ -333,6 +397,20 @@ class Shaker:
         self.attributes.add(name)
         for item, module in self.waiting.pop(name, []):
             self._keep(item, module)
+        for module in sorted(self.passed & self.live_modules):
+            if name in self.modules[module].scope:
+                self.use_name(self.modules[module], name)
+
+    def pass_module(self, name: str) -> None:
+        """Note that a module is a value, or that a string has its name."""
+        if name in self.modules and name not in self.passed:
+            self.passed.add(name)
+            if name in self.live_modules:
+                self._use_passed(self.modules[name])
+
+    def _use_passed(self, module: Module) -> None:
+        for name in sorted(self.attributes & module.scope.keys()):
+            self.use_name(module, name)
 
     def _keep(self, item: ast.stmt, module: Module) -> None:
         if id(item) not in self.live:
@@ -378,23 +456,29 @@ class Shaker:
         if isinstance(node, ast.Name):
             if node.id not in local:
                 self.use_name(module, node.id)
+            if isinstance(node.ctx, ast.Load):
+                # Attributes of modules do not come here, so this is the module itself.
+                target = module.name if node.id == "__name__" else self._module_of(node, module, local)
+                if target:
+                    self.pass_module(target)
         elif isinstance(node, ast.Global):
             for name in node.names:
                 self.use_name(module, name)
         elif isinstance(node, ast.Attribute):
-            target = self._module_of(node.value, module, local)
-            if target is None:
-                self.use_attribute(node.attr)
-            elif target in self.modules:
-                self.use_name(self.modules[target], node.attr)
-                if f"{target}.{node.attr}" in self.modules:
-                    self.use_module(f"{target}.{node.attr}")
-                self.use_module(target)
-            else:
-                self.use_attribute(node.attr)
+            self._visit_attribute(node, module, local)
+            if inner := self._module_of(node, module, local):
+                self.pass_module(inner)
+            return
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             if node.value.isidentifier():
                 self.use_attribute(node.value)
+            elif "." in node.value:
+                # Such as attrgetter("a.b"), or "{0.a}" in a format.
+                whole = all(part.isidentifier() for part in node.value.split("."))
+                pattern = r"[^\W\d]\w*" if whole else r"(?<=\.)[^\W\d]\w*"
+                for name in re.findall(pattern, node.value):
+                    self.use_attribute(name)
+            self.pass_module(node.value)
         elif isinstance(node, ast.keyword) and node.arg:
             self.use_attribute(node.arg)
         elif isinstance(node, ast.MatchClass):
@@ -402,6 +486,25 @@ class Shaker:
                 self.use_attribute(name)
         for child in ast.iter_child_nodes(node):
             self._visit(child, module, local)
+
+    def _visit_attribute(self, node: ast.Attribute, module: Module, local) -> None:
+        target = self._module_of(node.value, module, local)
+        if target is None:
+            self.use_attribute(node.attr)
+            self._visit(node.value, module, local)
+            return
+        if target in self.modules:
+            self.use_module(target)
+            self.use_name(self.modules[target], node.attr)
+            if f"{target}.{node.attr}" in self.modules:
+                self.use_module(f"{target}.{node.attr}")
+        else:
+            self.use_attribute(node.attr)
+        # The module before the dot is not passed on, only this one name from it.
+        if isinstance(node.value, ast.Attribute):
+            self._visit_attribute(node.value, module, local)
+        elif node.value.id not in local:
+            self.use_name(module, node.value.id)
 
     def _module_of(self, node: ast.expr, module: Module, local) -> str | None:
         """The module that an expression certainly stands for, if any."""

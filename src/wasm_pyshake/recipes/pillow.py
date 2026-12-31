@@ -1,0 +1,126 @@
+"""Pillow with FreeType and libwebp, like its wheels but without other libraries.
+
+Files that need zlib, libjpeg or another library cannot be read or written: such
+as PNG, JPEG and TIFF.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import sys
+from pathlib import Path
+
+from wasm_pyshake.recipes import Recipe
+from wasm_pyshake.toolchain import GITHUB, Toolchain
+
+VERSION = "12.2.0"
+PILLOW = (
+    f"pillow-{VERSION}",
+    "a830b1a40919539d07806aa58e1b114df53ddd43213d9c8b75847eee6c0182b5",
+    "https://files.pythonhosted.org/packages/8c/21/"
+    f"c2bcdd5906101a30244eaffc1b6e6ce71a31bd0742a01eb89e660ebfac2d/pillow-{VERSION}.tar.gz",
+)
+FREETYPE = (
+    "freetype-2-14-3",
+    "dc49de6b01a266eef4876a4dd34d9842c475d3e28ff2eff63bd2fb760ab56261",
+    f"{GITHUB}/freetype/freetype/archive/refs/tags/VER-2-14-3.tar.gz",
+)
+WEBP = (
+    "libwebp-1.6.0",
+    "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564",
+    "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz",
+)
+
+FREETYPE_SOURCES = """
+    autofit/autofit base/ftbase base/ftbbox base/ftbitmap base/ftdebug base/ftfstype base/ftgasp
+    base/ftglyph base/ftinit base/ftmm base/ftstroke base/ftsynth base/ftsystem bdf/bdf cff/cff
+    cid/type1cid gzip/ftgzip lzw/ftlzw pcf/pcf pfr/pfr psaux/psaux pshinter/pshinter
+    psnames/psnames raster/raster sdf/sdf sfnt/sfnt smooth/smooth svg/svg truetype/truetype
+    type1/type1 type42/type42 winfonts/winfnt
+""".split()
+
+# These functions take fewer parameters than Python passes them. Native machines
+# do not mind, but WebAssembly checks every call and would stop.
+MISSING_ARGUMENT = {
+    "_imaging.c": [
+        "_isblock", "_getextrema", "_getprojection", "_split", "_getpalettemode", "_chop_invert",
+        "ExportArrowSchemaPyCapsule", "ExportArrowArrayPyCapsule",
+    ],
+    "_imagingft.c": ["font_getvarnames", "font_getvaraxes"],
+    "_webp.c": ["_anim_decoder_get_info", "_anim_decoder_get_next", "_anim_decoder_reset"],
+    "encode.c": ["_encode_to_pyfd"],
+}  # fmt: skip
+
+
+def add_missing_arguments(text: str, functions: list[str]) -> str:
+    for function in functions:
+        text, count = re.subn(
+            rf"^({function}\([^,()]+)\) \{{",
+            r"\1, PyObject *Py_UNUSED(args)) {",
+            text,
+            flags=re.MULTILINE,
+        )
+        if count != 1:
+            sys.exit(f"Expected one C function {function}, found {count}")
+    return text
+
+
+def fixed_source(toolchain: Toolchain) -> Path:
+    original = toolchain.fetch(*PILLOW) / "src"
+    changed = {
+        file: add_missing_arguments((original / file).read_text(), functions)
+        for file, functions in MISSING_ARGUMENT.items()
+    }
+
+    def copy(folder: Path) -> None:
+        shutil.copytree(original, folder, dirs_exist_ok=True)
+        for file, text in changed.items():
+            (folder / file).write_text(text)
+
+    return toolchain.cached("pillow-source", [VERSION, *changed.values()], copy)
+
+
+def compile_pillow(toolchain: Toolchain, include: list[Path]) -> list[Path]:
+    freetype, webp = toolchain.fetch(*FREETYPE), toolchain.fetch(*WEBP)
+    source = fixed_source(toolchain)
+    fonts = toolchain.compile(
+        "freetype",
+        ["-O3", f"-I{freetype / 'include'}", "-DFT2_BUILD_LIBRARY"],
+        [freetype / "src" / f"{name}.c" for name in FREETYPE_SOURCES],
+        freetype,
+    )
+    codec = toolchain.compile(
+        "webp",
+        ["-O3", f"-I{webp}"],
+        sorted([*webp.glob("src/[demu]*/*.c"), *webp.glob("sharpyuv/*.c")]),
+        webp,
+    )
+    flags = ["-O3", *(f"-I{path}" for path in include), f"-I{freetype / 'include'}"]
+    flags += [f"-I{webp / 'src'}", f"-I{source / 'libImaging'}", f'-DPILLOW_VERSION="{VERSION}"']
+    names = "_imaging _imagingft _imagingmath _imagingmorph decode encode map display outline path"
+    files = [source / f"{name}.c" for name in names.split()]
+    files += sorted((source / "libImaging").glob("*.c"))
+    main = toolchain.compile("pillow", flags, files, source)
+    # Pillow's modules are normally separate files, and this one repeats two helpers.
+    renamed = [f"-DImagingSection{name}=WebPSection{name}" for name in ("Enter", "Leave")]
+    extra = toolchain.compile("pillow-webp", [*flags, *renamed], [source / "_webp.c"], source)
+    return [main, extra, codec, fonts]
+
+
+def python_source(toolchain: Toolchain) -> Path:
+    return fixed_source(toolchain)
+
+
+RECIPE = Recipe(
+    name="PIL",
+    modules={
+        "PIL._imaging": "PyInit__imaging",
+        "PIL._imagingft": "PyInit__imagingft",
+        "PIL._imagingmath": "PyInit__imagingmath",
+        "PIL._imagingmorph": "PyInit__imagingmorph",
+        "PIL._webp": "PyInit__webp",
+    },
+    python=python_source,
+    compile=compile_pillow,
+)

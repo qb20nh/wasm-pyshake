@@ -3,6 +3,7 @@
 #include <Python.h>
 #include <emscripten.h>
 #include <marshal.h>
+#include <unistd.h>
 
 /* These come from program.c, which link.py writes. */
 extern const char pyshake_module[];
@@ -11,6 +12,9 @@ extern const char pyshake_function[];
 enum kind { BYTES, TEXT, ERROR };
 
 static PyObject *function;
+static PyObject *ran; /* code by address, while a build looks for functions that run */
+static const unsigned char *filter; /* of names that this build left out */
+static char missing[256];           /* what a build without it needed */
 static PyObject *result; /* bytes */
 
 /* Text for JavaScript, which can have half of a surrogate pair. */
@@ -47,6 +51,82 @@ static enum kind keep_error(void) {
     return ERROR;
 }
 
+static uint32_t hash(const unsigned char *name, uint32_t value) {
+    while (*name) {
+        value = (value ^ *name++) * 0x01000193;
+    }
+    return value;
+}
+
+/* Stop if ``name`` was left out, so that JavaScript can use the full build. The
+ * program could otherwise go on without it. bundle.py makes the filter. */
+void pyshake_missing(PyObject *name) {
+    uint32_t bits, salt;
+    memcpy(&bits, filter, 4);
+    memcpy(&salt, filter + 4, 4);
+    if (!bits || !PyUnicode_Check(name)) {
+        return;
+    }
+    PyObject *error = PyErr_GetRaisedException();
+    PyObject *bytes = encode(name);
+    const unsigned char *text = (const unsigned char *)PyBytes_AS_STRING(bytes);
+    uint32_t place = hash(text, 0x811C9DC5 + salt), step = hash(text, 0x01000193 + salt) | 1;
+    int found = 1;
+    for (int i = 0; i < 7 && found; i++, place += step) {
+        found = filter[8 + place % bits / 8] >> (place % bits % 8) & 1;
+    }
+    if (found) {
+        snprintf(missing, sizeof(missing), "name %s", text);
+        __builtin_trap();
+    }
+    Py_DECREF(bytes);
+    PyErr_SetRaisedException(error);
+}
+
+/* All that is left of a Python function that no measurement ran. */
+static PyObject *left_out(PyObject *self, PyObject *unused) {
+    PyCodeObject *code = PyFrame_GetCode(PyEval_GetFrame());
+    snprintf(missing, sizeof(missing), "function %s\t%s\t%d", PyUnicode_AsUTF8(code->co_filename),
+             PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
+    __builtin_trap();
+}
+static PyMethodDef left_out_method = {"__left_out__", left_out, METH_NOARGS, NULL};
+
+EMSCRIPTEN_KEEPALIVE const char *missing_name(void) { return missing; }
+
+/* The first address that the program has not used yet. */
+EMSCRIPTEN_KEEPALIVE uintptr_t heap_end(void) { return (uintptr_t)sbrk(0); }
+
+static int note_call(PyObject *unused, PyFrameObject *frame, int event, PyObject *argument) {
+    if (event == PyTrace_CALL) {
+        /* Equal code is not the same code, so go by its address. */
+        PyCodeObject *code = PyFrame_GetCode(frame);
+        PyObject *key = PyLong_FromVoidPtr(code);
+        PyDict_SetItem(ran, key, (PyObject *)code);
+        Py_DECREF(key);
+        Py_DECREF(code);
+    }
+    return 0;
+}
+
+/* Call this before start_python() to have functions_ran(). */
+EMSCRIPTEN_KEEPALIVE void record_functions(void) { ran = Py_True; }
+
+/* A line with module, name and first line of every function that ran. */
+EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
+    PyEval_SetProfile(NULL, NULL);
+    PyObject *lines = PyBytes_FromString(""), *key, *value;
+    Py_ssize_t position = 0;
+    while (PyDict_Next(ran, &position, &key, &value)) {
+        PyCodeObject *code = (PyCodeObject *)value;
+        PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat(
+            "%s\t%s\t%d\n", PyUnicode_AsUTF8(code->co_filename), PyUnicode_AsUTF8(code->co_name),
+            code->co_firstlineno));
+    }
+    Py_XSETREF(result, lines);
+    return TEXT;
+}
+
 static int check(PyStatus status) {
     if (!PyStatus_Exception(status)) {
         return 1;
@@ -59,6 +139,10 @@ static int check(PyStatus status) {
 /* Register the Python modules in ``bundle``, which must stay in memory.
  * bundle.py describes its layout. */
 static void add_modules(const unsigned char *bundle) {
+    uint32_t bits;
+    memcpy(&bits, bundle, 4);
+    filter = bundle;
+    bundle += 8 + (bits + 7) / 8;
     int count;
     memcpy(&count, bundle, 4);
     bundle += 4;
@@ -97,6 +181,15 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
         return ERROR;
     }
     PyConfig_Clear(&config);
+    PyObject *builtins = PyEval_GetFrameBuiltins();
+    PyObject *method = PyCFunction_New(&left_out_method, NULL);
+    PyDict_SetItemString(builtins, left_out_method.ml_name, method);
+    Py_DECREF(method);
+    Py_DECREF(builtins);
+    if (ran) {
+        ran = PyDict_New();
+        PyEval_SetProfile(note_call, NULL);
+    }
     PyObject *module = PyImport_ImportModule(pyshake_module);
     if (module) {
         function = PyObject_GetAttrString(module, pyshake_function);

@@ -81,6 +81,12 @@ class Sampler:
             if (value := self.from_bytes(source.randbytes(ENTROPY))) is not None:
                 yield value
 
+    def varied(self, count: int) -> list[dict]:
+        """Different inputs with many extreme values. They do depend on each other."""
+        drawn: list[tuple] = []
+        self._test(st.tuples(*self.strategies), drawn, count)()
+        return [self._named(value) for value in drawn]
+
     def exhaustive(self, limit: int) -> list[dict] | None:
         """Every possible input, or None if there are more than ``limit``."""
         values = self._all(st.tuples(*self.strategies), limit)

@@ -30,6 +30,28 @@ class Recipe:
     compile: Callable[[Toolchain, list[Path]], list[Path]] = field(compare=False)
 
 
+# Calls in which C code gives the name of a Python object, or of a module.
+C_LOOKUP = re.compile(
+    r"_Py_ID\((\w+)\)|\b\w*(?:AttrString|CallMethod\w*|call_typing_\w+|ImportModule\w*)\(([^;]*?)\)"
+)
+
+
+def names_in_c(text: str) -> set[str]:
+    """Names of Python objects that this C code looks up."""
+    names = set()
+    for match in C_LOOKUP.finditer(text):
+        names |= {match[1]} if match[1] else set(re.findall(r'"([A-Za-z_][\w.]*)"', match[2]))
+    return names
+
+
+def names_in_folder(folder: Path) -> set[str]:
+    names = set()
+    for path in folder.rglob("*.c"):
+        if "test" not in path.name:
+            names |= names_in_c(path.read_text("utf-8", "surrogateescape"))
+    return names
+
+
 def replace_body(text: str, function: str, body: str) -> str:
     """Give a C function another body."""
     # Clinic can leave a comment before the body.

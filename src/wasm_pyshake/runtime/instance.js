@@ -1,6 +1,6 @@
 // One running interpreter.
 
-const BYTES = 0;
+const TEXT = 1;
 const ERROR = 2;
 
 /** An exception that Python raised. ``name`` is its Python type. */
@@ -14,23 +14,37 @@ export class PythonError extends Error {
   }
 }
 
+/** The program needed code that this build left out. */
+export class MissingCode extends Error {
+  /** @param what the Python function or name, if it was that */
+  constructor(what, cause) {
+    super(what ? `This build left out the ${what.replaceAll("\t", " ")}` : `This build stopped: ${cause.message}`);
+    this.name = "MissingCode";
+    this.what = what;
+    this.cause = cause;
+  }
+}
+
 /**
  * @param createModule the default export of runtime.mjs
  * @param wasm a WebAssembly.Module
  * @param app bytes of the Python code
+ * @param record whether to note which Python functions run
  */
-export async function startInstance(createModule, wasm, app) {
+export async function startInstance(createModule, wasm, app, record = false) {
   const lines = [];
   let exports;
-  const module = await createModule({
-    printErr: (line) => lines.push(line),
-    instantiateWasm(imports, done) {
-      WebAssembly.instantiate(wasm, imports).then((instance) => {
-        exports = instance.exports;
-        done(instance);
-      });
-      return {};
-    },
+  const module = await new Promise((resolve, reject) => {
+    createModule({
+      printErr: (line) => lines.push(line),
+      instantiateWasm(imports, done) {
+        WebAssembly.instantiate(wasm, imports).then((instance) => {
+          exports = instance.exports;
+          done(instance);
+        }, reject);
+        return {};
+      },
+    }).then(resolve, reject);
   });
   const place = (bytes) => {
     const address = module._malloc(bytes.length || 1);
@@ -41,19 +55,51 @@ export async function startInstance(createModule, wasm, app) {
     const start = module._result_data();
     return module.HEAPU8.slice(start, start + module._result_size());
   };
+  /** Run C code, and turn what stops it into an error with a reason. */
+  const guard = (run) => {
+    try {
+      return run();
+    } catch (error) {
+      const start = module._missing_name();
+      const bytes = module.HEAPU8.slice(start, module.HEAPU8.indexOf(0, start));
+      throw new MissingCode(new TextDecoder().decode(bytes), error);
+    }
+  };
   const failure = () => new PythonError(new TextDecoder().decode(read()));
 
+  if (record) module._record_functions();
   // Python reads its code from here for as long as it runs.
-  if (module._start_python(place(app)) === ERROR) {
+  if (guard(() => module._start_python(place(app))) === ERROR) {
     throw lines.length ? new Error(lines.join("\n")) : failure();
   }
+
+  // Every call starts from this memory. So no call can see what another one did,
+  // and objects that refer to each other do not pile up.
+  const saved = module.HEAPU8.slice(0, module._heap_end());
+  let used = false;
+  const reset = () => {
+    // Notes about functions must last from call to call.
+    if (!used || record) return;
+    const last = module._heap_end();
+    module.HEAPU8.set(saved);
+    module.HEAPU8.fill(0, saved.length, last);
+    used = false;
+  };
   return {
     exports,
+    reset,
     /** @returns {{text: boolean, bytes: Uint8Array}} */
     call(data) {
-      const kind = module._call(place(data), data.length);
+      reset();
+      used = true;
+      const kind = guard(() => module._call(place(data), data.length));
       if (kind === ERROR) throw failure();
-      return { text: kind !== BYTES, bytes: read() };
+      return { text: kind === TEXT, bytes: read() };
+    },
+    /** Text with the functions that ran since the start. Needs ``record``. */
+    functionsRan() {
+      module._functions_ran();
+      return new TextDecoder().decode(read());
     },
   };
 }

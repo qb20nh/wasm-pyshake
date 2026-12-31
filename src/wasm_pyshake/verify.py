@@ -3,25 +3,42 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import math
+import os
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from hypothesis import HealthCheck, find, settings
+from hypothesis import strategies as st
+from hypothesis.errors import NoSuchExample
 
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.inputs import decode, encode
 from wasm_pyshake.link import RUNTIME
 
+NEVER = 0xFFFFFFFF
+
 
 @dataclass(frozen=True)
 class Outcome:
-    """What a call gave. ``full`` tells whether it needed the full build."""
+    """What a call gave.
+
+    Args:
+        missing: what the small build did not have, if the call needed the full one
+        blocks: how many blocks of code it was the first to run, if that was measured
+    """
 
     result: bytes | str | None = None
     error: str | None = None
-    full: bool = False
+    missing: str | None = field(default=None, compare=False)
+    blocks: int = field(default=0, compare=False)
 
 
 def expected(entry: Entry, kwargs: dict) -> Outcome:
@@ -36,23 +53,182 @@ def expected(entry: Entry, kwargs: dict) -> Outcome:
     return Outcome(result)
 
 
-def run(folder: Path, wasm: str, app: str, inputs: list[dict]) -> list[Outcome]:
-    """The outcomes in a WebAssembly build, one call after the other."""
-    with tempfile.TemporaryDirectory() as temporary:
-        data, output = Path(temporary, "inputs"), Path(temporary, "outputs")
-        calls = [encode(kwargs) for kwargs in inputs]
-        data.write_bytes(b"".join(len(call).to_bytes(4, "little") + call for call in calls))
-        command = ["node", RUNTIME / "node.js", folder, wasm, app, data, output]
-        done = subprocess.run(command, capture_output=True, text=True)
-        if done.returncode:
-            sys.exit(f"The build stopped:\n{done.stderr[-3000:]}")
-        return [read_outcome(json.loads(line)) for line in output.read_text().splitlines()]
+@dataclass
+class Measured:
+    outcomes: list[Outcome]
+    first: list[int]  # for each block, the first call that ran it
+    functions: set[tuple[str, str, int]]
+
+
+def run(
+    folder: Path,
+    small: tuple[str, str],
+    inputs: list[dict],
+    full: tuple[str, str] | None = None,
+    cover: bool = False,
+    functions: bool = False,
+    jobs: int | None = None,
+) -> Measured:
+    """Make these calls in a WebAssembly build.
+
+    Args:
+        small: the names of its wasm file and its Python code
+        full: the same for the build to turn to when code is missing
+        cover: whether the wasm file marks its blocks
+        functions: whether to note the Python functions that run
+    """
+    jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
+
+    def part(number: int) -> tuple[list[Outcome], bytes, str]:
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions")}
+            calls = [encode(kwargs) for kwargs in inputs[number::jobs]]
+            Path(paths["inputs"]).write_bytes(
+                b"".join(len(call).to_bytes(4, "little") + call for call in calls)
+            )
+            chosen = {"cover": cover, "functions": functions, "inputs": True, "outputs": True}
+            config = {name: path for name, path in paths.items() if chosen[name]}
+            config |= {"folder": str(folder), "small": small, "full": full}
+            settings_file = Path(temporary, "settings")
+            settings_file.write_text(json.dumps(config))
+            command = ["node", RUNTIME / "node.js", settings_file]
+            done = subprocess.run(command, capture_output=True, text=True)
+            if done.returncode:
+                raise SystemExit(f"The build stopped:\n{done.stderr[-3000:]}")
+            lines = Path(paths["outputs"]).read_text().splitlines()
+            return (
+                [read_outcome(json.loads(line)) for line in lines],
+                Path(paths["cover"]).read_bytes() if cover else b"",
+                Path(paths["functions"]).read_text() if functions else "",
+            )
+
+    with ThreadPoolExecutor(jobs) as pool:
+        parts = list(pool.map(part, range(jobs)))
+    outcomes = [Outcome()] * len(inputs)
+    first: list[int] = []
+    names = set()
+    for number, (own, marks, text) in enumerate(parts):
+        outcomes[number::jobs] = own
+        # Turn the numbers of calls in this part into numbers in ``inputs``.
+        mine = [
+            NEVER if call == NEVER else number + call * jobs for call in memoryview(marks).cast("I")
+        ]
+        first = [min(pair) for pair in zip(first, mine, strict=True)] if first else mine
+        for line in text.splitlines():
+            module, name, number_of_line = line.split("\t")
+            names.add((module, name, int(number_of_line)))
+    return Measured(outcomes, first, names)
 
 
 def read_outcome(line: dict) -> Outcome:
-    if "error" in line:
-        return Outcome(error=line["error"], full=line.get("full", False))
-    result: bytes | str = base64.b64decode(line["result"])
-    if line["text"]:
-        result = result.decode("utf-8", "surrogatepass")
-    return Outcome(result, full=line.get("full", False))
+    result: bytes | str | None = None
+    if "result" in line:
+        result = base64.b64decode(line["result"])
+        if line["text"]:
+            result = result.decode("utf-8", "surrogatepass")
+    return Outcome(result, line.get("error"), line.get("missing"), line.get("blocks", 0))
+
+
+Compare = Callable[[bytes | str, bytes | str], bool]
+
+
+def mismatch(actual: Outcome, wanted: Outcome, same: Compare | None = None) -> str | None:
+    """What is wrong with an outcome, or None."""
+    if actual == wanted and type(actual.result) is type(wanted.result):
+        return None
+    if same and None not in (actual.result, wanted.result) and same(actual.result, wanted.result):
+        return None
+    return f"WebAssembly gave {show(actual)}, Python gave {show(wanted)}"
+
+
+def show(outcome: Outcome) -> str:
+    if outcome.error is not None:
+        return outcome.error
+    text = repr(outcome.result)
+    if len(text) <= 80:
+        return text
+    data = outcome.result if isinstance(outcome.result, bytes) else outcome.result.encode("utf-8", "surrogatepass")
+    return f"{text[:60]}... ({len(data)} bytes, SHA-256 {hashlib.sha256(data).hexdigest()[:12]})"
+
+
+def upper_bound(failures: int, trials: int) -> float:
+    """The highest share of failing inputs that fits, with 95% confidence.
+
+    This is the one-sided Clopper-Pearson bound. It is about inputs that are drawn
+    like these ``trials``, each without regard to the others.
+    """
+    if failures >= trials:
+        return 1.0
+
+    def at_most(share: float) -> float:
+        return sum(
+            math.comb(trials, k) * share**k * (1 - share) ** (trials - k) for k in range(failures + 1)
+        )
+
+    low, high = 0.0, 1.0
+    for _ in range(60):
+        middle = (low + high) / 2
+        low, high = (middle, high) if at_most(middle) > 0.05 else (low, middle)
+    return high
+
+
+def check_deterministic(target: str, paths: list[Path], inputs: list[dict]) -> None:
+    """Stop if ordinary Python gives different results for the same input."""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from wasm_pyshake.entry import load_entry\n"
+        "from wasm_pyshake.inputs import decode\n"
+        "from wasm_pyshake.verify import expected, show\n"
+        "entry = load_entry(sys.argv[1], [Path(path) for path in sys.argv[2:]])\n"
+        "for line in sys.stdin: print(ascii(show(expected(entry, decode(bytes.fromhex(line))))))\n"
+    )
+    calls = "\n".join(encode(kwargs).hex() for kwargs in inputs)
+    command = [sys.executable, "-c", code, target, *map(str, paths)]
+
+    def once(_: int) -> list[str]:
+        done = subprocess.run(command, input=calls, capture_output=True, text=True)
+        if done.returncode:
+            raise SystemExit(done.stderr)
+        return done.stdout.splitlines()
+
+    with ThreadPoolExecutor(2) as pool:
+        one, two = pool.map(once, range(2))
+    for kwargs, first, second in zip(inputs, one, two, strict=True):
+        if first != second:
+            sys.exit(
+                f"{target} gave two different results for {str(kwargs)[:200]}:\n  {first}\n  {second}\n"
+                "Its result may only depend on its arguments. If it needs random numbers or the "
+                "time, take a seed or a time as an argument."
+            )
+
+
+def smallest(entry: Entry, fails: Callable[[dict], bool], kwargs: dict) -> dict:
+    """The simplest input that still fails, or ``kwargs`` if there is no simpler one."""
+    names = list(entry.strategies)
+    options = settings(
+        database=None, deadline=None, max_examples=2000, suppress_health_check=list(HealthCheck)
+    )
+    strategy = st.tuples(*entry.strategies.values()).map(
+        lambda values: dict(zip(names, values, strict=True))
+    )
+    try:
+        return find(strategy, fails, settings=options)
+    except NoSuchExample:
+        return kwargs
+
+
+class Corpus:
+    """A folder with inputs that a build must always be measured with."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+
+    def load(self) -> list[dict]:
+        return [decode(path.read_bytes()) for path in sorted(self.folder.glob("*.marshal"))]
+
+    def add(self, kwargs: dict) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        data = encode(kwargs)
+        name = hashlib.sha256(data).hexdigest()[:16]
+        (self.folder / f"{name}.marshal").write_bytes(data)

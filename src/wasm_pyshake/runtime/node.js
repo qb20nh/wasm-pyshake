@@ -1,30 +1,88 @@
 // Runs many calls under Node, for the build and its tests.
-// Usage: node node.js <folder> <wasm> <app> <inputs> <outputs>
-// ``inputs`` has the length (4 bytes) and the marshalled arguments of each call.
-// ``outputs`` gets one line of JSON for each.
+// Usage: node node.js <settings>, a JSON file with
+//   folder     where the build is
+//   small      its wasm and app file
+//   full       the same for the full build, if calls may need it
+//   inputs     a file with the length (4 bytes) and the marshalled arguments of each call
+//   outputs    gets one line of JSON for each call
+//   cover      gets the first call (4 bytes) that ran each block, for an instrumented file
+//   functions  gets the Python functions that ran
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PythonError, startInstance } from "./instance.js";
+import { MissingCode, PythonError, startInstance } from "./instance.js";
 
-const [folder, wasm, app, inputs, outputs] = process.argv.slice(2);
+const NEVER = 0xffffffff;
+const settings = JSON.parse(readFileSync(process.argv[2]));
+const { folder, small, full, inputs, outputs, cover, functions } = settings;
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
-const instance = await startInstance(
-  createModule,
-  new WebAssembly.Module(readFileSync(join(folder, wasm))),
-  readFileSync(join(folder, app)),
-);
+const starter = ([wasm, app]) => {
+  let files;
+  return () => {
+    files ??= [new WebAssembly.Module(readFileSync(join(folder, wasm))), readFileSync(join(folder, app))];
+    return startInstance(createModule, ...files, Boolean(functions));
+  };
+};
+const start = starter(small);
+const startFull = full && starter(full);
+let instance;
+let fullInstance;
+let first; // for each block, the first call that ran it
+let known = 0;
+
+const note = (index) => {
+  const marks = new Uint8Array(instance.exports.cov.buffer);
+  first ??= new Uint32Array(marks.length).fill(NEVER);
+  const before = known;
+  for (let place = 0; place < marks.length; place++) {
+    if (marks[place] && first[place] === NEVER) {
+      first[place] = index;
+      known++;
+    }
+  }
+  return known - before;
+};
+
+const call = async (data) => {
+  const line = {};
+  let outcome;
+  try {
+    instance ??= await start();
+    outcome = instance.call(data);
+  } catch (error) {
+    if (error instanceof MissingCode) {
+      line.missing = error.what || "code";
+      instance = undefined;
+      if (startFull) {
+        fullInstance ??= await startFull();
+        try {
+          outcome = fullInstance.call(data);
+        } catch (another) {
+          if (!(another instanceof PythonError)) throw another;
+          error = another;
+        }
+      }
+    }
+    if (!outcome) line.error = `${error.name}: ${error.message}`;
+  }
+  if (outcome) Object.assign(line, { text: outcome.text, result: Buffer.from(outcome.bytes).toString("base64") });
+  return line;
+};
+
 const data = readFileSync(inputs);
 const lines = [];
+const ran = new Set();
+const keepFunctions = () => instance?.functionsRan().split("\n").forEach((line) => line && ran.add(line));
 for (let position = 0; position < data.length; ) {
   const size = data.readUInt32LE(position);
   position += 4 + size;
-  try {
-    const { text, bytes } = instance.call(data.subarray(position - size, position));
-    lines.push({ text, result: Buffer.from(bytes).toString("base64") });
-  } catch (error) {
-    if (!(error instanceof PythonError)) throw error;
-    lines.push({ error: `${error.name}: ${error.message}`, trace: error.trace });
-  }
+  const line = await call(data.subarray(position - size, position));
+  if (cover && instance) line.blocks = note(lines.length);
+  lines.push(line);
 }
+if (functions) {
+  keepFunctions();
+  writeFileSync(functions, [...ran].join("\n"));
+}
+if (cover) writeFileSync(cover, Buffer.from(first.buffer));
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

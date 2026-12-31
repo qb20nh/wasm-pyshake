@@ -18,12 +18,12 @@ VERSION = "3.14.2"
 SHA = "452d758a660bf1faa31b0b5e39999721b6034421b1cb0a3a26223a344c4fa949"
 FLAGS = "-DNDEBUG -O3 -flto -sSUPPORT_LONGJMP=wasm"
 
-# Modules that need an operating system or a library without a recipe.
+# Modules that need a library without a recipe, or sockets or processes. CPython
+# leaves out others that Emscripten has no system calls for by itself.
 UNSUPPORTED = """
-    _bz2 _ctypes _curses _curses_panel _dbm _gdbm _hashlib _interpchannels
-    _interpqueues _interpreters _lsprof _lzma _multiprocessing _posixshmem
-    _posixsubprocess _remote_debugging _scproxy _socket _sqlite3 _ssl _tkinter _uuid
-    _zstd fcntl grp mmap pwd readline resource select syslog termios xxsubtype zlib
+    _bz2 _ctypes _curses _curses_panel _dbm _gdbm _hashlib _interpchannels _interpqueues
+    _interpreters _lzma _multiprocessing _posixshmem _posixsubprocess _remote_debugging
+    _scproxy _socket _sqlite3 _ssl _tkinter _uuid _zstd readline xxsubtype zlib
 """.split()
 
 SIGNALS = """
@@ -32,6 +32,8 @@ SIGNALS = """
 #define Py_EMSCRIPTEN_SIGNAL_HANDLING 0
 static int _Py_emscripten_signal_clock = 1;
 """
+# main.c defines this function. It does not return if a build left out the name.
+MISSING = "struct _object; void pyshake_missing(struct _object *name);\n"
 # Loops of references go away when the runtime resets its memory after a call.
 # This looks for them only if a single call needs very much of it.
 COLLECT_LATE = """
@@ -82,13 +84,38 @@ def edits(folder: Path) -> dict[str, str]:
         + "void\n_Py_ScheduleGC(PyThreadState *tstate)\n{\n"
         + "    if ((uintptr_t)sbrk(0) < COLLECT_ABOVE) return;\n",
     )
+    # Notice when a program puts together a name that was left out.
+    builtins = replace_once(
+        MISSING + read("Python/bltinmodule.c"),
+        "            PyObject *dflt = args[2];\n",
+        "            PyObject *dflt = args[2];\n            pyshake_missing(name);\n",
+    )
+    builtins = replace_once(
+        builtins,
+        "        result = PyObject_GetAttr(v, name);\n    }\n    return result;\n",
+        "        result = PyObject_GetAttr(v, name);\n"
+        "        if (result == NULL) pyshake_missing(name);\n    }\n    return result;\n",
+    )
+    builtins = replace_once(
+        builtins,
+        "    if (v == NULL) {\n        Py_RETURN_FALSE;\n",
+        "    if (v == NULL) {\n        pyshake_missing(name);\n        Py_RETURN_FALSE;\n",
+    )
+    imports = replace_body(
+        MISSING + read("Python/import.c"), "_PyImport_InitExternal", "return PyStatus_Ok();"
+    )
+    imports = replace_once(
+        imports,
+        "    if (status == FROZEN_NOT_FOUND || status == FROZEN_DISABLED) {\n        Py_RETURN_NONE;\n",
+        "    if (status == FROZEN_NOT_FOUND || status == FROZEN_DISABLED) {\n"
+        "        pyshake_missing(name);\n        Py_RETURN_NONE;\n",
+    )
     return {
+        "Python/bltinmodule.c": builtins,
         "Python/codecs.c": codecs,
         "Python/pylifecycle.c": lifecycle,
         "Python/gc.c": collector,
-        "Python/import.c": replace_body(
-            read("Python/import.c"), "_PyImport_InitExternal", "return PyStatus_Ok();"
-        ),
+        "Python/import.c": imports,
         "Modules/getpath.c": replace_body(
             read("Modules/getpath.c"), "_PyConfig_InitPathConfig", "return PyStatus_Ok();"
         ),

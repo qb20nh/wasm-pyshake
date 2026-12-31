@@ -1,0 +1,117 @@
+"""Just enough of the WebAssembly file format to change its data."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+CUSTOM = 0
+DATA = 11
+DATA_COUNT = 12
+
+
+class Reader:
+    def __init__(self, data: bytes, position: int = 0):
+        self.data = data
+        self.position = position
+
+    def byte(self) -> int:
+        self.position += 1
+        return self.data[self.position - 1]
+
+    def unsigned(self) -> int:
+        result = shift = 0
+        while True:
+            byte = self.byte()
+            result |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return result
+
+    def signed(self) -> int:
+        result = shift = 0
+        while True:
+            byte = self.byte()
+            result |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return result - (1 << shift) if byte & 64 else result
+
+    def take(self, size: int) -> bytes:
+        self.position += size
+        return self.data[self.position - size : self.position]
+
+    def text(self) -> str:
+        return self.take(self.unsigned()).decode()
+
+
+def unsigned(value: int) -> bytes:
+    result = bytearray()
+    while value > 127:
+        result.append(value & 127 | 128)
+        value >>= 7
+    return bytes([*result, value])
+
+
+def signed(value: int) -> bytes:
+    result = bytearray()
+    while not -64 <= value < 64:
+        result.append(value & 127 | 128)
+        value >>= 7
+    return bytes([*result, value & 127])
+
+
+def sections(wasm: bytes) -> Iterator[tuple[int, bytes]]:
+    reader = Reader(wasm, 8)
+    while reader.position < len(wasm):
+        number = reader.byte()
+        yield number, reader.take(reader.unsigned())
+
+
+def custom_sections(wasm: bytes) -> dict[str, bytes]:
+    found = {}
+    for number, body in sections(wasm):
+        if number == CUSTOM:
+            reader = Reader(body)
+            name = reader.text()
+            found[name] = body[reader.position :]
+    return found
+
+
+def join(parts: list[tuple[int, bytes]]) -> bytes:
+    header = b"\0asm\1\0\0\0"
+    return header + b"".join(bytes([n]) + unsigned(len(body)) + body for n, body in parts)
+
+
+def read_memory(body: bytes) -> bytearray:
+    """The start of the memory that a data section fills."""
+    reader = Reader(body)
+    memory = bytearray()
+    for _ in range(reader.unsigned()):
+        if reader.unsigned() != 0 or reader.byte() != 0x41:
+            raise ValueError("Expected data with a fixed address")
+        address = reader.signed()
+        reader.byte()  # the end of the address
+        data = reader.take(reader.unsigned())
+        memory.extend(bytes(max(0, address + len(data) - len(memory))))
+        memory[address : address + len(data)] = data
+    return memory
+
+
+# A new segment costs about this many bytes, so shorter runs of zeros stay.
+GAP = 12
+
+
+def write_memory(memory: bytes) -> tuple[int, bytes]:
+    """The number of segments, and a data section that fills this memory."""
+    segments = []
+    position = 0
+    while position < len(memory):
+        if not memory[position]:
+            position += 1
+            continue
+        end = memory.find(bytes(GAP), position)
+        end = len(memory) if end < 0 else end
+        data = bytes(memory[position:end]).rstrip(b"\0")
+        segments.append(b"\0\x41" + signed(position) + b"\x0b" + unsigned(len(data)) + data)
+        position = end
+    return len(segments), unsigned(len(segments)) + b"".join(segments)

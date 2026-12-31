@@ -1,7 +1,7 @@
 import ast
 
 import pytest
-from shaking import assert_same, shaken
+from shaking import assert_same, outcomes, shaken
 
 
 def text(result, module="app"):
@@ -310,3 +310,109 @@ def test_errors_and_global_state_match():
             if x == "bad": raise Problem(f"no {x}")
             return count
     """, "a", "bad", "a")
+
+
+HELPER = """
+    LIMIT = 3
+    def size(x): return x * LIMIT
+    def lost(): return 1
+"""
+
+
+@pytest.mark.parametrize("module", [
+    "helper", "sys.modules['helper']", "sys.modules.get('helper')", "[helper][0]",
+])  # fmt: skip
+def test_module_used_as_a_value_keeps_the_names_read_from_it(module):
+    result = assert_same(f"""
+        import sys
+        import helper
+        def ask(module, x): return module.size(x)
+        def run(x): return ask({module}, x)
+    """, 1, helper=HELPER)
+    assert "lost" in result.removed
+
+
+def test_module_that_looks_itself_up_keeps_the_names_read_from_it():
+    assert_same("""
+        import sys
+        LIMIT = 4
+        def ask(module): return module.LIMIT
+        def run(x): return ask(sys.modules[__name__])
+    """, 1)
+
+
+def test_import_for_its_side_effect_stays():
+    result = assert_same("""
+        import registry
+        import plugin
+        from helper import also_unused
+        def run(x): return registry.NAMES
+        def lost(): return also_unused
+    """, 1, registry="NAMES = []", plugin="import registry\nregistry.NAMES.append('plugin')", helper="also_unused = 1")
+    assert "helper" not in result.modules
+
+
+def test_names_that_c_code_asks_for_stay():
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    extra = {"app": "import helper\ndef run(x): return x", "helper": dedent(HELPER)}
+    result = shake([("app", "run")], sources | extra, packages, host_c_modules(), {"size", "helper"})
+    assert "helper" in result.modules and "size" not in result.removed
+
+
+def test_functions_that_did_not_run_lose_their_bodies():
+    source = """
+        import csv
+        def run(x):
+            if x: return helper()
+            return other()
+        def helper(): return 1
+        def other(): return csv.reader([])
+    """
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    ran = {("app", "run", 3), ("app", "helper", 6)}
+    result = shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(), ran=ran)
+    assert "csv" not in result.modules
+    assert "def other():\n    __left_out__()" in text(result)
+    assert outcomes({"app": text(result)}, [1]) == ["1"]
+
+
+def test_functions_that_did_not_run_are_told_apart_by_line():
+    source = """
+        from typing import NamedTuple
+        class A(NamedTuple):
+            a: int
+        class B(NamedTuple):
+            a: int
+        def run(x): return B(1)._replace(a=x), A(1)._replace
+        def later(): yield 1
+        async def soon(): return 1
+        USED = later, soon
+        def show(): return USED
+    """
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    result = shake([("app", "run"), ("app", "show")], sources | {"app": dedent(source)}, packages,
+                   host_c_modules(), ran={("app", "run", 7), ("app", "_replace", 5), ("app", "show", 11)})  # fmt: skip
+    first, second = text(result).split("class B")
+    assert "def _replace(self, /, **kwds):\n        __left_out__()" in first
+    assert "kwds.pop" in second
+    assert "yield 1" in second and "async def soon():\n    return 1" in second
+
+
+@pytest.mark.parametrize("use", ["operator.attrgetter('inner.size')(Box())", "'{0.inner.size}'.format(Box())"])
+def test_dotted_names_in_strings_stay(use):
+    assert_same(f"""
+        import operator
+        class Inner:
+            @property
+            def size(self): return 3
+        class Box:
+            @property
+            def inner(self): return Inner()
+        def run(x): return {use}
+    """, 1)

@@ -7,6 +7,7 @@ import importlib.util
 import marshal
 import struct
 import sys
+from collections.abc import Set
 from pathlib import Path
 from types import CodeType
 
@@ -64,13 +65,19 @@ def without_line_tables(code: CodeType) -> CodeType:
     return code.replace(co_consts=constants, co_linetable=b"")
 
 
-def pack(modules: dict[str, ast.Module], packages: set[str]) -> bytes:
-    """All modules in one file, which ``add_modules()`` in main.c reads.
+def pack(
+    modules: dict[str, ast.Module],
+    packages: Set[str],
+    removed: Set[str] = frozenset(),
+    absent: Set[str] = frozenset(),
+) -> bytes:
+    """All modules in one file, which main.c reads.
 
-    It has their number, then for each a name, its code size (negative for a
+    It has a filter of the ``removed`` names, which does not have the ``absent``
+    ones by accident. Then follow the number of modules, and for each a name, its code size (negative for a
     package) and its code. Numbers have four bytes.
     """
-    result = struct.pack("<i", len(modules))
+    result = bloom(removed, absent) + struct.pack("<i", len(modules))
     for name, tree in modules.items():
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
         data = marshal.dumps(without_line_tables(code))
@@ -81,7 +88,8 @@ def pack(modules: dict[str, ast.Module], packages: set[str]) -> bytes:
 
 def unpack(data: bytes) -> list[tuple[str, bool, bytes]]:
     modules = []
-    position = 4
+    (bits,) = struct.unpack_from("<I", data)
+    position = 8 + (bits + 7) // 8 + 4
     while position < len(data):
         end = data.index(0, position)
         (size,) = struct.unpack_from("<i", data, end + 1)
@@ -96,9 +104,9 @@ BITS_PER_NAME = 10
 HASHES = 7
 
 
-def places(name: str, bits: int) -> list[int]:
-    first = fnv1a(name.encode("utf-8", "surrogatepass"), 0x811C9DC5)
-    step = fnv1a(name.encode("utf-8", "surrogatepass"), 0x01000193) | 1
+def places(name: str, bits: int, salt: int) -> list[int]:
+    first = fnv1a(name.encode("utf-8", "surrogatepass"), 0x811C9DC5 + salt)
+    step = fnv1a(name.encode("utf-8", "surrogatepass"), 0x01000193 + salt) | 1
     return [(first + i * step) % 2**32 % bits for i in range(HASHES)]
 
 
@@ -108,19 +116,24 @@ def fnv1a(data: bytes, value: int) -> int:
     return value
 
 
-def bloom(names: set[str]) -> bytes:
+def bloom(names: Set[str], absent: Set[str] = frozenset()) -> bytes:
     """A small filter that knows all ``names``, and wrongly about 1% of others.
 
-    It has the number of bits in four bytes, then the bits. hooks.c reads it.
+    None of the others are in ``absent``. It has the number of bits and a number
+    that changes all places, each in four bytes, then the bits. main.c reads it.
     """
     bits = len(names) * BITS_PER_NAME
-    table = bytearray((bits + 7) // 8)
-    for name in names:
-        for place in places(name, bits):
-            table[place // 8] |= 1 << place % 8
-    return struct.pack("<I", bits) + table
+    for salt in range(1000):
+        table = bytearray((bits + 7) // 8)
+        for name in names:
+            for place in places(name, bits, salt):
+                table[place // 8] |= 1 << place % 8
+        result = struct.pack("<II", bits, salt) + table
+        if not any(bloom_has(result, name) for name in absent - names):
+            return result
+    raise ValueError(f"No filter leaves out all of {len(absent)} names")
 
 
 def bloom_has(data: bytes, name: str) -> bool:
-    (bits,) = struct.unpack_from("<I", data)
-    return bits > 0 and all(data[4 + p // 8] >> p % 8 & 1 for p in places(name, bits))
+    bits, salt = struct.unpack_from("<II", data)
+    return bits > 0 and all(data[8 + p // 8] >> p % 8 & 1 for p in places(name, bits, salt))

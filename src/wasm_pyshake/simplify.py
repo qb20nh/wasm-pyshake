@@ -200,6 +200,8 @@ def drop_type_bases(node: ast.ClassDef) -> None:
     """
     if any(last_name(item) == "runtime_checkable" for item in node.decorator_list):
         return
+    if node.name == "Protocol":
+        return  # In ``typing`` itself, which looks for this base.
     kept, subscripted = [], False
     for base in node.bases:
         plain = base.value if isinstance(base, ast.Subscript) else base

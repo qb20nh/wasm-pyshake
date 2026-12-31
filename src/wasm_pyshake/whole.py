@@ -10,7 +10,7 @@ from pathlib import Path
 from wasm_pyshake.bundle import host_c_modules, pack, read_sources
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.link import link
-from wasm_pyshake.recipes import Recipe, cpython
+from wasm_pyshake.recipes import Recipe, cpython, names_in_folder
 from wasm_pyshake.shake import Shaken, shake
 from wasm_pyshake.toolchain import Toolchain
 
@@ -41,6 +41,7 @@ class Whole:
     sources: dict[str, str]
     packages: set[str]
     c_modules: dict[str, set[str] | None]
+    c_names: set[str]
     shaken: Shaken
     absent: set[str]
 
@@ -60,11 +61,15 @@ def build_whole(
     }
     for recipe in recipes:
         c_modules |= dict.fromkeys(recipe.modules)
-    shaken = shake(roots, sources, packages, c_modules)
-    (out / "app.bin").write_bytes(pack(shaken.modules, shaken.packages))
+    c_names = set().union(
+        *(names_in_folder(interpreter / "source" / part) for part in ("Python", "Objects", "Modules")),
+        *(names_in_folder(recipe.python(toolchain)) for recipe in recipes),
+    )
+    shaken = shake(roots, sources, packages, c_modules, c_names)
+    (out / "app.bin").write_bytes(pack(shaken.modules, shaken.packages, shaken.removed))
     (out / "full.bin").write_bytes(pack_all(sources, packages))
     absent = link(toolchain, interpreter, recipes, roots[0], shaken.c_modules, out)
-    return Whole(out, roots, sources, packages, c_modules, shaken, absent)
+    return Whole(out, roots, sources, packages, c_modules, c_names, shaken, absent)
 
 
 def pack_all(sources: dict[str, str], packages: set[str]) -> bytes:

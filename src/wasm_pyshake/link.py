@@ -50,6 +50,7 @@ def link(
         "emcc", "-O3", *COMMON, *(f"-I{path}" for path in include),
         RUNTIME / "main.c", program, *archives, *cpython.libraries(interpreter),
         "-o", out / "runtime.mjs", "-lm", "--profiling-funcs",
+        "-Wl,--emit-relocs", f"-Wl,-Map={out / 'whole.map'}",
         "-sMODULARIZE", "-sEXPORT_ES6", "-sENVIRONMENT=web,worker,node", "-sFILESYSTEM=0",
         "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=2GB", "-sSTACK_SIZE=5MB",
         "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8",
