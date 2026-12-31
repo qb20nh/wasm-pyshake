@@ -175,8 +175,14 @@ class SmallBuild:
     def _find_functions(self) -> None:
         """Note the Python functions that run, and the names that the program makes up."""
         self._shake(None)
+        # Most inputs need the same things, so a few of them can tell first.
+        scouts = self.new[:: len(self.new) // SCOUTS + 1]
+        for inputs in [scouts, self.new] if len(scouts) < len(self.new) else [self.new]:
+            self._find_functions_of(inputs)
+
+    def _find_functions_of(self, inputs: list[dict]) -> None:
         for _ in range(ATTEMPTS):
-            found = run(self.folder, (self.source, "candidate.bin"), self.new, functions=True)
+            found = run(self.folder, (self.source, "candidate.bin"), inputs, functions=True)
             self.functions |= found.functions
             self.lines |= found.lines
             before = len(self.names) + len(self.docs)
