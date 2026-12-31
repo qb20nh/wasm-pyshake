@@ -315,3 +315,15 @@ def test_import_star_goes_on_without_names_that_nothing_uses(toolchain, tmp_path
     assert [(item.result, bool(item.missing)) for item in found] == [
         ("aTrue" if way == "in" else "ab", True) for way in ways
     ]
+
+
+def test_import_star_does_not_skip_what_replaces_something_else(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("replace")
+    (folder / "tools.py").write_text("def cherry(): return 'right'\ndef sum(x): return 'right'\n__all__ = 'cherry sum'.split()\n")
+    (folder / "replace_app.py").write_text(
+        "def cherry(): return 'wrong'\nfrom tools import *\ndef run(x): return f'{cherry()} {sum([x])}'\n"
+    )
+    whole = build_whole(toolchain, Entry("replace_app", "run", None, {}), [folder], [], folder / "out")
+    small = SmallBuild(toolchain, whole)
+    small.add([{"x": 1}])
+    assert [item.result for item in small.measure()] == ["right right"]

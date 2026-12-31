@@ -9,7 +9,10 @@
 // first address that the program has not used, which this moves up. All measurements
 // must be done after that: other addresses can make a program take other paths.
 //
-// ``used`` has a note for each byte of data, as node.js writes them.
+// ``used`` has a note for each byte of data, as node.js writes them. After those comes
+// a byte for each instruction that writes memory: whether it replaces data that nobody
+// read. That data is missing in the new file. So these instructions also note in the
+// shadow that there is something now.
 //
 // In the new file, a byte that was read has its value xor KEY, and any other one is
 // zero, so it takes no room. exact.js runs before the program: it finds the missing
@@ -22,6 +25,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { addFunctions, countFunctions, leb, LOADS, mapInstructions, mapSections, Reader, signed } from "./blocks.js";
+import { isCopy, isFill, STORES } from "./trace.js";
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c;
 // Notes of node.js: a byte that was written before it was read, always or in some calls.
@@ -108,7 +112,7 @@ export function reserve(wasm, breakAt) {
   return Buffer.concat([result, custom(ROOM, { start, size, first })]);
 }
 
-export function guard(wasm, used) {
+export function guard(wasm, used, stores = used.subarray(readData(wasm).length)) {
   let room;
   mapSections(wasm, (id, body) => {
     if (isRoom(id, body)) room = JSON.parse(body.subarray(1 + body[0]));
@@ -156,14 +160,49 @@ export function guard(wasm, used) {
     }
     return made.get(name);
   };
+  const once = (name, make) => {
+    if (!made.has(name)) made.set(name, functions + added.push(make()) - 1);
+    return made.get(name);
+  };
+  const clears = (code, offset) =>
+    once(`clear ${code} ${offset}`, () => {
+      const [size, type] = STORES[code];
+      const [zero, clear] = { 1: [0x41, 0x3a], 2: [0x41, 0x3b], 4: [0x41, 0x36], 8: [0x42, 0x37] }[size];
+      const address = offset ? [...get, 0x41, ...signed(offset), 0x6a] : get;
+      return { parameters: [I32, type], results: [], locals: [[1, I32]], body: [
+        ...get, 0x20, 1, code, 0, ...leb(offset), ...place(address, 2), zero, 0, clear, 0, ...leb(first),
+      ] };
+    });
+  // The same for any number of bytes, given an address and a size.
+  const clearAll = () =>
+    once("clear", () => ({ parameters: [I32, I32], results: [], locals: [[2, I32]], body: [
+      0x02, 0x40, 0x03, 0x40,
+      0x20, 2, 0x20, 1, 0x4f, 0x0d, 1, // all bytes done
+      ...place([0x20, 0, 0x20, 2, 0x6a], 3), 0x41, 0, 0x3a, 0, ...leb(first),
+      0x20, 2, 0x41, 1, 0x6a, 0x21, 2, 0x0c, 0, 0x0b, 0x0b,
+    ] }));
+  const thenClear = (name, inner) =>
+    once(name, () => ({ parameters: [I32, I32, I32], results: [], locals: [], body: [
+      0x20, 0, 0x20, 1, 0x20, 2, ...inner, 0x20, 0, 0x20, 2, 0x10, ...leb(clearAll()),
+    ] }));
   let copy;
+  let store = 0;
   const change = (code, reader, at) => {
     if (code in LOADS) {
       const inner = new Reader(reader.bytes, at + 1);
       inner.unsigned();
       return { instead: Buffer.from([0x10, ...leb(checked(code, inner.unsigned()))]) };
     }
-    if (code === 0xfc && reader.bytes[at + 1] === 10) {
+    if (code in STORES) {
+      if (!stores[store++]) return null;
+      const inner = new Reader(reader.bytes, at + 1);
+      inner.unsigned();
+      return { instead: Buffer.from([0x10, ...leb(clears(code, inner.unsigned()))]) };
+    }
+    if (isFill(code, reader, at)) {
+      return stores[store++] ? { instead: Buffer.from([0x10, ...leb(thenClear("fill", [0xfc, 11, 0]))]) } : null;
+    }
+    if (isCopy(code, reader, at)) {
       copy ??= functions + added.push({ parameters: [I32, I32, I32], results: [], locals: [[2, I32]], body: [
         0x02, 0x40,
         0x20, 1, 0x41, ...signed(start + size), 0x4f, 0x0d, 0, // the source is after the data
@@ -173,7 +212,8 @@ export function guard(wasm, used) {
         0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b,
         0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 10, 0, 0,
       ] }) - 1;
-      return { instead: Buffer.from([0x10, ...leb(copy)]) };
+      const index = stores[store++] ? thenClear("copy", [0x10, ...leb(copy)]) : copy;
+      return { instead: Buffer.from([0x10, ...leb(index)]) };
     }
     return null;
   };

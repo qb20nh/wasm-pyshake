@@ -19,7 +19,7 @@ const exact = (original, inputs) => {
   for (const x of inputs) traced.f(x);
   const notes = new Uint8Array(traced.used.buffer).slice(0, 64).map((note) => [0, WRITTEN, READ][note]);
   notes.fill(READ, BREAK);
-  const file = guard(wasm, notes);
+  const file = guard(wasm, notes, new Uint8Array(traced.stores.buffer));
   const run = (x) => {
     const module = new WebAssembly.Module(file);
     const { memory, f } = new WebAssembly.Instance(module, {}).exports;
@@ -120,3 +120,19 @@ test("writing below the data does not change the data", { skip }, () => {
   assert.equal(before.zero.length, 0);
   assert.equal(f(4), "c".charCodeAt(0));
 });
+
+for (const [name, store] of [
+  ["i32.store", "(i32.store (i32.const 20) (local.get $x))"], ["i64.store", "(i64.store offset=4 (i32.const 16) (i64.extend_i32_u (local.get $x)))"],
+  ["i32.store8", "(i32.store8 (i32.const 20) (local.get $x)) (i32.store8 (i32.const 21) (i32.const 0)) (i32.store16 (i32.const 22) (i32.const 0))"],
+  ["memory.copy", "(i32.store (i32.const 100) (local.get $x)) (memory.copy (i32.const 20) (i32.const 100) (i32.const 4))"],
+  ["memory.fill", "(memory.fill (i32.const 20) (local.get $x) (i32.const 4))"],
+]) {
+  test(`data that is replaced before it is read is not in the file, and does not stop the program: ${name}`, { skip }, () => {
+    const wasm = make(`(if (i32.lt_u (local.get $x) (i32.const 50)) (then ${store})) (i32.load (i32.const 20))`);
+    const { file, run } = exact(wasm, [7]);
+    assert.equal(run(7), start(wasm).f(7));
+    assert.equal(run(9), start(wasm).f(9));
+    stops(() => run(60)); // Now it would need the value from the file.
+    assert.equal(readData(file).subarray(0, BREAK).filter((value) => value).length, 0);
+  });
+}

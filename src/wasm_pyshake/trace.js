@@ -4,18 +4,41 @@
 //
 // The notes are in a second memory named ``used``, with a byte for each address
 // below the end: 0 if nothing touched it, 1 if it was written before it was read,
-// and 2 if the program read the value that the file gave it.
+// and 2 if the program read the value that the file gave it. A third memory named
+// ``stores`` has a 1 for each instruction that was the first to replace a value from the
+// file that nobody had read, and that is not zero. They count from the start of the code.
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { addFunctions, append, countFunctions, leb, LOADS, mapInstructions, mapSections, Reader, signed } from "./blocks.js";
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c;
 // Bytes written, and the type of the value, by instruction.
-const STORES = { 0x36: [4, I32], 0x37: [8, I64], 0x38: [4, F32], 0x39: [8, F64], 0x3a: [1, I32], 0x3b: [2, I32], 0x3c: [1, I64], 0x3d: [2, I64], 0x3e: [4, I64] };
+export const STORES = { 0x36: [4, I32], 0x37: [8, I64], 0x38: [4, F32], 0x39: [8, F64], 0x3a: [1, I32], 0x3b: [2, I32], 0x3c: [1, I64], 0x3d: [2, I64], 0x3e: [4, I64] };
 
 const constant = (value) => [0x41, ...signed(value)];
 const get = (index) => [0x20, index];
 const set = (index) => [0x21, index];
+
+export const isCopy = (code, reader, start) => code === 0xfc && reader.bytes[start + 1] === 10;
+export const isFill = (code, reader, start) => code === 0xfc && reader.bytes[start + 1] === 11;
+
+/** Note that an instruction replaces data, given an address, an offset, a size and its number. */
+const replaces = (limit) => ({
+  parameters: [I32, I32, I32, I32],
+  results: [],
+  locals: [[1, I32]],
+  body: [
+    ...get(0), ...get(1), 0x6a, ...set(4),
+    0x02, 0x40, 0x03, 0x40, // block, loop
+    ...get(2), 0x45, 0x0d, 1, // no bytes left
+    ...get(4), ...constant(limit), 0x4f, 0x0d, 1, // past the data
+    ...get(4), 0x2d, 0x40, 1, 0, 0x45, ...get(4), 0x2d, 0, 0, 0x41, 0, 0x47, 0x71, 0x04, 0x40, // not noted, and not zero
+    ...get(3), 0x41, 1, 0x3a, 0x40, 2, 0, 0x0b,
+    ...get(4), 0x41, 1, 0x6a, ...set(4),
+    ...get(2), 0x41, 1, 0x6b, ...set(2),
+    0x0c, 0, 0x0b, 0x0b,
+  ],
+});
 
 /** Mark ``size`` bytes at ``address + offset``, all i32 parameters, unless noted already. */
 const marker = (note, limit, returns) => ({
@@ -38,28 +61,33 @@ const marker = (note, limit, returns) => ({
 
 export function trace(wasm, limit) {
   const functions = countFunctions(wasm);
-  const READ = functions, WROTE = functions + 1, COPY = functions + 2, FILL = functions + 3;
+  const READ = functions, WROTE = functions + 1, COPY = functions + 2, FILL = functions + 3, REPLACES = functions + 4;
   const call = (index) => [0x10, ...leb(index)];
   const added = [
     marker(2, limit, true),
     marker(1, limit, false),
-    { parameters: [I32, I32, I32], results: [], locals: [], body: [
+    { parameters: [I32, I32, I32, I32], results: [], locals: [], body: [
       ...get(1), ...constant(0), ...get(2), ...call(READ), 0x1a,
+      ...get(0), ...constant(0), ...get(2), ...get(3), ...call(REPLACES),
       ...get(0), ...constant(0), ...get(2), ...call(WROTE),
       ...get(0), ...get(1), ...get(2), 0xfc, 10, 0, 0,
     ] },
-    { parameters: [I32, I32, I32], results: [], locals: [], body: [
+    { parameters: [I32, I32, I32, I32], results: [], locals: [], body: [
+      ...get(0), ...constant(0), ...get(2), ...get(3), ...call(REPLACES),
       ...get(0), ...constant(0), ...get(2), ...call(WROTE), ...get(0), ...get(1), ...get(2), 0xfc, 11, 0,
     ] },
+    replaces(limit),
   ];
   const storeAt = {};
   for (const [code, [size, type]] of Object.entries(STORES)) {
     storeAt[code] = functions + added.length;
-    added.push({ parameters: [I32, type, I32], results: [], locals: [], body: [
+    added.push({ parameters: [I32, type, I32, I32], results: [], locals: [], body: [
+      ...get(0), ...get(2), ...constant(size), ...get(3), ...call(REPLACES),
       ...get(0), ...get(2), ...constant(size), ...call(WROTE),
       ...get(0), ...get(2), 0x6a, ...get(1), Number(code), 0, 0,
     ] });
   }
+  let stores = 0;
   const change = (code, reader, start) => {
     if (code in LOADS) {
       const inner = new Reader(reader.bytes);
@@ -71,16 +99,18 @@ export function trace(wasm, limit) {
       const inner = new Reader(reader.bytes);
       inner.position = start + 1;
       inner.unsigned();
-      return { instead: Buffer.from([...constant(inner.unsigned()), ...call(storeAt[code])]) };
+      return { instead: Buffer.from([...constant(inner.unsigned()), ...constant(stores++), ...call(storeAt[code])]) };
     }
-    if (code === 0xfc && reader.bytes[start + 1] === 10) return { instead: Buffer.from(call(COPY)) };
-    if (code === 0xfc && reader.bytes[start + 1] === 11) return { instead: Buffer.from(call(FILL)) };
+    if (isCopy(code, reader, start)) return { instead: Buffer.from([...constant(stores++), ...call(COPY)]) };
+    if (isFill(code, reader, start)) return { instead: Buffer.from([...constant(stores++), ...call(FILL)]) };
     return null;
   };
-  const changed = mapSections(wasm, (id, body) => {
-    if (id === 5) return append(body, [[0, ...leb(Math.ceil(limit / 65536) || 1)]]);
-    if (id === 7) return append(body, [[4, ...Buffer.from("used"), 2, 1]]);
-    return id === 10 ? mapInstructions(body, change) : body;
+  const code = mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change) : body));
+  const pages = (size) => leb(Math.ceil(size / 65536) || 1);
+  const changed = mapSections(code, (id, body) => {
+    if (id === 5) return append(body, [[0, ...pages(limit)], [0, ...pages(stores)]]);
+    if (id === 7) return append(body, [[4, ...Buffer.from("used"), 2, 1], [6, ...Buffer.from("stores"), 2, 2]]);
+    return body;
   });
   return addFunctions(changed, added);
 }

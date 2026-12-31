@@ -258,9 +258,9 @@ class SmallBuild:
             # The optimiser moves and joins blocks, so the last pass goes without it.
             if number < PASSES - 1:
                 self._optimise("stripped.wasm", "runtime.wasm", "-Oz")
-        used, found = notes(folder, "stripped.wasm", "app.bin", self.inputs)
+        used, stores, found = notes(folder, "stripped.wasm", "app.bin", self.inputs)
         self._expect_same(found.outcomes)
-        (folder / "used").write_bytes(used)
+        (folder / "used").write_bytes(used + stores)
         self._guard("guard", "stripped.wasm", "runtime.wasm", folder / "used")
         self._expect_same(self.run(self.inputs, full=False))
 

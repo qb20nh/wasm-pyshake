@@ -9,7 +9,8 @@
 //   cover      gets the first call (4 bytes) that ran each block, for an instrumented file
 //   used       gets a byte for each byte of data, for a file that trace.js changed:
 //              0 if no call used it, 1 if it is written before the first call, 2 if some
-//              call wrote it before reading it, and 3 if the program read it
+//              call wrote it before reading it, and 3 if the program read it. After
+//              those, a byte for each instruction that writes, 1 if it replaced unread data
 //   functions  gets the Python functions that ran
 //   files      a file with the real place and the size of each file that the program can read
 //   opened     gets the ones that it opened
@@ -59,12 +60,16 @@ let atStart;
 const READ = 2;
 const startNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
-  atStart ??= notes.slice();
+  if (!atStart) {
+    atStart = notes.slice();
+    // What replaces data before the first call does that every time.
+    new Uint8Array(instance.exports.stores.buffer).fill(0);
+  }
   for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
 };
 const ran = new Set();
 const keepFunctions = (text = instance?.functionsRan() ?? "") => text.split("\n").forEach((line) => line && ran.add(line));
-let total;
+let total, stores;
 const keepNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
   total ??= new Uint8Array(notes.length);
@@ -73,6 +78,9 @@ const keepNotes = () => {
     const note = notes[i] === READ ? 3 : atStart[i] ? 1 : 2;
     if (note > total[i]) total[i] = note;
   }
+  const own = new Uint8Array(instance.exports.stores.buffer);
+  stores ??= new Uint8Array(own.length);
+  own.forEach((note, i) => note && (stores[i] = 1));
 };
 
 // Node cannot encode images. stills.py makes the same kinds of files as a browser.
@@ -179,6 +187,6 @@ if (functions) {
   writeFileSync(functions, [...ran].join("\n"));
 }
 if (opened) writeFileSync(opened, JSON.stringify([...(store?.opened ?? [])]));
-if (used) writeFileSync(used, total ?? "");
+if (used) writeFileSync(used, Buffer.concat([total ?? [], stores ?? []].map((notes) => Buffer.from(notes))));
 if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

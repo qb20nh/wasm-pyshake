@@ -12,6 +12,7 @@ from wasm_pyshake.wasm import DATA, read_memory, sections
 
 # The note of a byte that the program read, see runtime/node.js.
 READ = 3
+PAGE = 65536
 
 
 @dataclass(frozen=True)
@@ -64,19 +65,21 @@ def marks(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes,
     return bytes(call != NEVER for call in found.first), found
 
 
-def notes(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, Measured]:
-    """For each byte of data, what the calls did with it, see runtime/node.js."""
+def notes(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, bytes, Measured]:
+    """For each byte of data, what the calls did with it, see runtime/node.js. And for each
+    instruction that writes memory, whether it replaced data that nobody had read."""
     name = f"tracing-{wasm}"
     end = len(memory((folder / wasm).read_bytes()))
     subprocess.run(["node", blocks.SCRIPT.with_name("trace.js"), folder / wasm, folder / name, str(end)], check=True)
     found = _measure(folder, name, app, inputs, used=True)
-    return found.used[:end], found
+    pages = max(1, -(-end // PAGE))
+    return found.used[:end], found.used[pages * PAGE :], found
 
 
 def audit(folder: Path, wasm: str, app: str, inputs: list[dict]) -> Audit:
     filled = blocks.filled(folder / wasm)
     ran, found = marks(folder, wasm, app, inputs)
-    used, _ = notes(folder, wasm, app, inputs)
+    used, _, _ = notes(folder, wasm, app, inputs)
     data = memory((folder / wasm).read_bytes())
     stops = blocks.stops(folder / wasm)
     return Audit(

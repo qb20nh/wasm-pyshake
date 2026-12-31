@@ -131,7 +131,8 @@ def edits(folder: Path) -> dict[str, str]:
         "    attr = _PyObject_GenericGetAttrWithDict((PyObject *)m, name, NULL, suppress);\n"
         "    if (attr) {\n        return attr;\n    }\n    pyshake_missing(name);\n",
     )
-    # ``import *`` goes on without them. Only using one later has to stop.
+    # ``import *`` goes on without them, and only using one later has to stop. But if there
+    # is something else with that name, the program would use that one.
     stars = replace_once(
         MISSING + read("Python/intrinsics.c"),
         "        value = PyObject_GetAttr(v, name);\n        if (value == NULL)\n",
@@ -141,6 +142,10 @@ def edits(folder: Path) -> dict[str, str]:
         "        pyshake_star = 0;\n"
         "        if (value == NULL && left_out) {\n"
         "            _PyErr_Clear(tstate);\n"
+        "            if (!PyDict_CheckExact(locals) || PyDict_GetItemWithError(locals, name)\n"
+        "                || PyDict_GetItemWithError(PyEval_GetBuiltins(), name)) {\n"
+        "                pyshake_missing(name);\n"
+        "            }\n"
         "            Py_DECREF(name);\n"
         "            continue;\n"
         "        }\n"
