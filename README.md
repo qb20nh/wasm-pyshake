@@ -46,7 +46,7 @@ await python.call({ name: "ab", times: 2 }); // "abab"
 
 | 옵션 | 뜻 |
 |---|---|
-| `--package PIL` | 쓰는 패키지. C 코드가 있는 패키지는 `recipes/`에 빌드 방법이 있어야 합니다. 지금은 Pillow(`PIL`)와 NumPy(`numpy`)가 있고, Matplotlib(`matplotlib`)은 시험 중입니다. |
+| `--package PIL` | 쓰는 패키지. C 코드가 있는 패키지는 `recipes/`에 빌드 방법이 있어야 합니다. 지금은 Pillow(`PIL`), NumPy(`numpy`), SciPy(`scipy`), scikit-learn(`sklearn`), Matplotlib(`matplotlib`)이 있습니다. NumPy를 뺀 나머지 과학 패키지는 아직 시험 중입니다. |
 | `--mode strip` | 전체 빌드를 만들지 않습니다. 뺀 코드에 닿으면 그 이름을 알리는 오류가 납니다. |
 | `--exact` | 측정한 입력이 쓰지 않은 코드와 데이터를 **모두** 뺍니다. 더 작지만 더 느리고, 전체 빌드가 필요한 호출이 늘 수 있습니다. 아래를 보세요. |
 | `--browser webp` | Pillow의 WebP 저장을 브라우저가 대신합니다. 훨씬 빠르지만 애니메이션 파일이 커지고 픽셀이 조금 다를 수 있습니다. WebP를 저장할 수 없는 브라우저는 전체 빌드를 받습니다. |

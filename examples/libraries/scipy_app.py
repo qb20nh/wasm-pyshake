@@ -19,7 +19,7 @@ def analyse(values, kind):
         case "fit":
             line = optimize.least_squares(lambda p: p[0] * x + p[1] - data, [0.0, 0.0])
             low = optimize.minimize(lambda p: (p[0] - 1) ** 2 + (p[1] + data[0]) ** 2, [0.0, 0.0], method="BFGS")
-            result = [line.x.tolist(), low.x.round(5).tolist(), optimize.brentq(lambda t: t**3 - 2, 0, 2)]
+            result = [line.x.round(5).tolist(), low.x.round(5).tolist(), optimize.brentq(lambda t: t**3 - 2, 0, 2)]
         case "solve":
             matrix = np.eye(len(data)) * 30 + np.outer(data, data) / 50
             grid = sparse.diags([4.0, -1.0, -1.0], [0, 1, -1], shape=(len(data), len(data)), format="csc")
