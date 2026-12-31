@@ -6,7 +6,7 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 
-from wasm_pyshake.recipes import Recipe, meson
+from wasm_pyshake.recipes import Recipe, meson, replace_once
 from wasm_pyshake.toolchain import Toolchain
 
 HOST = "https://files.pythonhosted.org/packages"
@@ -33,6 +33,26 @@ MODULES = """
 """.split()
 
 
+# A module's C++ objects are normally made when Python loads it. In a single file all of
+# them are made before Python starts. So what these do must wait until the module loads.
+WAITING_ENUMS = {
+    "          py::gil_scoped_acquire gil; \\\n": "          p11x::waiting().push_back([args] { \\\n",
+    "          return 0; \\\n": "          }); \\\n          return 0; \\\n",
+    "    auto bind_enums(py::module mod) -> void\n    {\n": """    auto waiting() -> std::vector<std::function<void()>>&
+    {
+      static std::vector<std::function<void()>> all;
+      return all;
+    }
+
+    auto bind_enums(py::module mod) -> void
+    {
+      for (auto& make: waiting()) make();
+      waiting().clear();
+""",
+    "#include <pybind11/pybind11.h>\n": "#include <pybind11/pybind11.h>\n\n#include <functional>\n#include <vector>\n",
+}
+
+
 def compile_contourpy(toolchain: Toolchain, include: list[Path]) -> list[Path]:
     source = toolchain.fetch(*CONTOURPY)
     return [meson.build(toolchain, "contourpy", source, include, [], ("tests",), tools=("pybind11-config",)) / "lib.a"]
@@ -47,7 +67,16 @@ def compile_kiwisolver(toolchain: Toolchain, include: list[Path]) -> list[Path]:
 
 
 def compile_matplotlib(toolchain: Toolchain, include: list[Path]) -> list[Path]:
-    source = toolchain.fetch(*MATPLOTLIB)
+    original = toolchain.fetch(*MATPLOTLIB)
+    header = (original / "src" / "_enums.h").read_text()
+    for old, new in WAITING_ENUMS.items():
+        header = replace_once(header, old, new)
+
+    def copy(folder: Path) -> None:
+        shutil.copytree(original, folder, dirs_exist_ok=True)
+        (folder / "src" / "_enums.h").write_text(header)
+
+    source = toolchain.cached(f"{MATPLOTLIB[0]}-patched", [header], copy)
     options = ["-Dmacosx=false", "-DrcParams-backend=agg"]
     return [meson.build(toolchain, "matplotlib", source, include, options, ("_tkagg",), tools=("pybind11-config",)) / "lib.a"]
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from wasm_pyshake.bundle import host_c_modules, pack, read_files, read_sources
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.link import link
-from wasm_pyshake.recipes import Recipe, cpython, names_in_folder
+from wasm_pyshake.recipes import Recipe, cpython, names_in_folder, zlib
 from wasm_pyshake.shake import Shaken, shake
 from wasm_pyshake.toolchain import Toolchain
 
@@ -67,6 +67,7 @@ def build_whole(
 ) -> Whole:
     """Write ``whole.wasm``, ``runtime.mjs``, ``app.bin`` and ``full.bin`` to ``out``."""
     out.mkdir(parents=True, exist_ok=True)
+    recipes = [zlib.RECIPE, *recipes]
     folders = [cpython.source(toolchain) / "Lib", *(recipe.python(toolchain) for recipe in recipes)]
     sources, packages = read_sources([*folders, *paths])
     start = (entry.module, entry.name)
@@ -76,7 +77,7 @@ def build_whole(
         name: names.get(name) for name in cpython.modules(interpreter)
     }
     for recipe in recipes:
-        c_modules |= dict.fromkeys(recipe.modules)
+        c_modules |= {name: names.get(name) for name in recipe.modules}
     c_names = set().union(
         *(names_in_folder(interpreter / "source" / part) for part in ("Python", "Objects", "Modules")),
         *(names_in_folder(recipe.python(toolchain)) for recipe in recipes),

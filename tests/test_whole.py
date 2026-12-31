@@ -138,3 +138,24 @@ def read():
         assert outcome.error is None
         # There is no source code: it is not data.
         assert eval(outcome.result) == ["한글\nlines\n", b"\xfe\xff", b"\1\2", ["bytes.bin", "more"], ["text.txt"], 76800, True, False, False]
+
+
+def test_zlib_works(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("zlib")
+    (folder / "zlib_app.py").write_text("""
+import gzip, zlib
+def run(data):
+    packed = zlib.compress(data, 9)
+    parts = zlib.compressobj()
+    return repr([packed, zlib.decompress(packed) == data, zlib.crc32(data), zlib.adler32(data), parts.compress(data) + parts.flush(),
+                 gzip.decompress(gzip.compress(data, mtime=0)) == data])
+""")
+    entry = Entry("zlib_app", "run", None, {})
+    build_whole(toolchain, entry, [folder], [], folder / "out")
+    data = bytes(i * i % 251 for i in range(5000)) + b"abc" * 500
+    (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"data": data}]).outcomes
+    packed, right, crc, adler, parts, right_gzip = eval(found.result)
+    import zlib
+
+    assert (right, right_gzip, crc, adler) == (True, True, zlib.crc32(data), zlib.adler32(data))
+    assert zlib.decompress(packed) == zlib.decompress(parts) == data

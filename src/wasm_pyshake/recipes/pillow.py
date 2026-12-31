@@ -1,6 +1,6 @@
 """Pillow with FreeType and libwebp, like its wheels but without other libraries.
 
-Files that need zlib, libjpeg or another library cannot be read or written: such
+Files that need libjpeg or another library cannot be read or written: such
 as PNG, JPEG and TIFF.
 """
 
