@@ -185,7 +185,9 @@ class SmallBuild:
             self.touched |= found.touched
             if len(self.names) + len(self.docs) == before:
                 if self.whole.entry not in {(module, name) for module, name, _ in self.functions}:
-                    raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
+                    first = found.outcomes[0]
+                    trace = "\n".join(line for line in first.trace.splitlines() if "_frozen_importlib" not in line)
+                    raise SystemExit(f"The program does not start: {first.error}\n{trace}")
                 return
             # The program went on without them, so what it did then does not count for much.
             self._shake(None)

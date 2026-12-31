@@ -153,7 +153,10 @@ const call = async (data) => {
         }
       }
     }
-    if (!outcome) line.error = `${error.name}: ${error.message}`;
+    if (!outcome) {
+      line.error = `${error.name}: ${error.message}`;
+      if (error.trace) line.trace = error.trace;
+    }
   }
   if (outcome) Object.assign(line, { text: outcome.text, result: Buffer.from(outcome.bytes).toString("base64") });
   return line;

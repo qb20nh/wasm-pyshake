@@ -40,6 +40,7 @@ class Outcome:
     error: str | None = None
     missing: str | None = field(default=None, compare=False)
     blocks: int = field(default=0, compare=False)
+    trace: str = field(default="", compare=False)  # the functions that an error passed through
 
 
 def expected(entry: Entry, kwargs: dict) -> Outcome:
@@ -183,7 +184,7 @@ def read_outcome(line: dict) -> Outcome:
         result = base64.b64decode(line["result"])
         if line["text"]:
             result = result.decode("utf-8", "surrogatepass")
-    return Outcome(result, line.get("error"), line.get("missing"), line.get("blocks", 0))
+    return Outcome(result, line.get("error"), line.get("missing"), line.get("blocks", 0), line.get("trace", ""))
 
 
 Compare = Callable[[bytes | str, bytes | str], bool]

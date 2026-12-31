@@ -87,3 +87,29 @@ def test_a_module_that_looks_at_line_numbers_has_them():
     assert table("import x\nx.y()") == b""
     for text in ("import sys\nprint(sys._getframe().f_lineno)", "from traceback import extract_stack\nextract_stack()"):
         assert table(text)
+
+
+def test_a_folder_without_init_is_a_package_too(tmp_path):
+    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
+    (tmp_path / "a" / "__init__.py").write_text("")
+    (tmp_path / "a" / "b" / "c" / "d.py").write_text("x = 1")
+    sources, packages = read_sources([(tmp_path, "a")])
+    assert sources == {"a": "", "a.b": "", "a.b.c": "", "a.b.c.d": "x = 1"} and packages == {"a", "a.b", "a.b.c"}
+
+
+def test_places_are_set_where_a_program_looks_at_them():
+    def run(**modules):
+        trees = {name.replace("_dot_", "."): ast.parse(text) for name, text in modules.items()}
+        found = {}
+        for name, _, code in unpack(pack(("a", "b"), trees, {"pack"})):
+            space = {}
+            try:
+                exec(marshal.loads(code), space)
+            except (ImportError, AttributeError):
+                pass
+            found[name] = {key: value for key, value in space.items() if key in ("__file__", "__path__")}
+        return found
+
+    assert run(pack="'text'\nfrom __future__ import annotations\nx = __file__", other="") == {"pack": {"__file__": "/lib/pack/__init__.py"}, "other": {}}
+    assert run(pack="", other="import pack\nx = pack.__path__") == {"pack": {"__path__": ["/lib/pack"]}, "other": {}}
+    assert run(pack="", other="import pack\nx = pack.__file__")["pack"] == {"__file__": "/lib/pack/__init__.py"}

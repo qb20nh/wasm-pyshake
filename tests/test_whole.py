@@ -62,7 +62,7 @@ def test_every_module_that_the_full_build_can_import_starts(toolchain, tmp_path_
     build_whole(toolchain, Entry("imports_app", "run", None, {}), [folder], [], folder / "out")
     names = ["zipimport", "pkgutil", "importlib.resources", "importlib.metadata", "sysconfig", "inspect", "logging",
              "unittest", "tempfile", "zoneinfo", "email", "html.parser", "urllib.parse", "xml.etree.ElementTree",
-             "socket", "urllib.request", "http.client", "asyncio", "statistics", "fractions", "difflib", "textwrap", "string", "pprint", "copy", "argparse", "shutil"]  # fmt: skip
+             "socket", "ctypes", "ctypes.util", "urllib.request", "http.client", "asyncio", "statistics", "fractions", "difflib", "textwrap", "string", "pprint", "copy", "argparse", "shutil"]  # fmt: skip
     found = run(folder / "out", ("whole.wasm", "full.bin"), [{"name": name} for name in names]).outcomes
     assert {name: item.error for name, item in zip(names, found) if item.result != name} == {}
 

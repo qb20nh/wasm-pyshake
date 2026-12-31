@@ -52,6 +52,12 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
                 sources[path.stem] = path.read_text("utf-8")
             # How Python was built is not known, and has no use here.
             sources["_sysconfigdata__emscripten_wasm32-emscripten"] = "build_time_vars = {}"
+    # A folder without __init__.py is a package as well, with nothing in it.
+    for name in list(sources):
+        while name := name.rpartition(".")[0]:
+            if name not in packages and not sources.get(name):
+                sources[name] = ""
+                packages.add(name)
     return sources, packages
 
 
@@ -79,24 +85,38 @@ def read_files(folders: list[Path | tuple[Path, str]]) -> dict[str, Path]:
     return files
 
 
-def add_place(tree: ast.Module, name: str, is_package: bool) -> None:
-    """Set ``__file__`` in a module that looks at it.
+def looked_at(modules: dict[str, ast.Module]) -> set[str]:
+    """Which of ``__file__`` and ``__path__`` a program asks other modules for."""
+    return {
+        node.attr
+        for name, tree in modules.items()
+        if not is_standard(name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in ("__file__", "__path__")
+    }
+
+
+def add_place(tree: ast.Module, name: str, is_package: bool, asked: Set[str]) -> None:
+    """Set ``__file__`` and ``__path__`` if the module, or another one, looks at them.
 
     Those of Python itself have no files to look for, and some take other paths then.
     """
     if is_standard(name):
         return
-    if not any(isinstance(node, ast.Name) and node.id == "__file__" for node in ast.walk(tree)):
-        return
-    path = "/".join([LIBRARY, *name.split("."), *(["__init__"] if is_package else [])]) + ".py"
+    asked = asked | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    folder = "/".join([LIBRARY, *name.split(".")])
+    lines = []
+    if "__file__" in asked:
+        lines.append(f"__file__ = {f'{folder}/__init__.py' if is_package else f'{folder}.py'!r}")
+    if "__path__" in asked and is_package:
+        lines.append(f"__path__ = [{folder!r}]")
     start = 0
-    for start, item in enumerate(tree.body):
-        future = isinstance(item, ast.ImportFrom) and item.module == "__future__"
-        if not future and not (start == 0 and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)):
+    for item in tree.body:
+        text = start == 0 and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+        if not text and not (isinstance(item, ast.ImportFrom) and item.module == "__future__"):
             break
-    line = ast.parse(f"__file__ = {path!r}").body
-    tree.body[start:start] = [ast.copy_location(node, tree.body[start]) for node in line]
-    ast.fix_missing_locations(tree)
+        start += 1
+    tree.body[start:start] = ast.parse("\n".join(lines)).body
 
 
 def host_c_modules() -> dict[str, set[str]]:
@@ -155,8 +175,9 @@ def pack(
     """
     result = b"".join(name.encode() + b"\0" for name in entry)
     result += bloom(removed, absent) + struct.pack("<i", len(modules))
+    asked = looked_at(modules)
     for name, tree in modules.items():
-        add_place(tree, name, name in packages)
+        add_place(tree, name, name in packages, asked)
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
         data = marshal.dumps(code if lines or reads_lines(tree) else without_line_tables(code))
         size = -len(data) if name in packages else len(data)

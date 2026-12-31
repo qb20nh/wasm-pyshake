@@ -57,7 +57,7 @@ MODULES = """
     optimize._slsqplib optimize._trlib._trlib optimize._zeros optimize.cython_optimize._zeros
     signal._max_len_seq_inner signal._peak_finding_utils signal._sigtools signal._sosfilt
     signal._spline signal._upfirdn_apply sparse._csparsetools sparse.csgraph._flow
-    sparse.csgraph._matching sparse.csgraph._min_spanning_tree sparse.csgraph._reordering
+    sparse.csgraph._matching sparse.csgraph._min_spanning_tree sparse.csgraph._reordering sparse.csgraph._shortest_path
     sparse.csgraph._tools sparse.csgraph._traversal sparse.linalg._dsolve._superlu
     sparse.linalg._eigen.arpack._arpacklib sparse.linalg._propack._propack
     sparse.sparsetools._sparsetools spatial._ckdtree spatial._distance_pybind
@@ -68,6 +68,23 @@ MODULES = """
     stats._biasedurn stats._levy_stable.levyst stats._qmc_cy stats._qmvnt_cy stats._rcont.rcont
     stats._sobol stats._stats stats._unuran.unuran_wrapper
 """
+
+
+# Python packages that SciPy's build puts into ``scipy._external``, and where they are.
+EXTERNAL = {
+    "array_api_compat": "subprojects/array_api_compat/array_api_compat/array_api_compat",
+    "array_api_extra": "subprojects/array_api_extra/src/array_api_extra",
+    "cobyqa": "subprojects/cobyqa/cobyqa",
+    "packaging_version": "scipy/_external/packaging_version/src",
+    "pyprima": "subprojects/pyprima/pyprima/pyprima/src/pyprima",
+}
+
+
+# These are not where they are built.
+MOVED = {
+    "scipy.sparse.linalg._propack._propack": "scipy.sparse.linalg._propack",
+    "scipy.sparse.sparsetools._sparsetools": "scipy.sparse._sparsetools",
+}
 
 
 def openblas(toolchain: Toolchain) -> Path:
@@ -94,31 +111,37 @@ def openblas(toolchain: Toolchain) -> Path:
 def compile_scipy(toolchain: Toolchain, include: list[Path]) -> list[Path]:
     blas = openblas(toolchain)
     built = meson.build(
-        toolchain, "scipy", toolchain.fetch(*SCIPY), [*include, numpy.headers(toolchain, include)], OPTIONS, ("test",),
+        toolchain, "scipy", toolchain.fetch(*SCIPY), [*include, numpy.headers(toolchain, include)], OPTIONS, ("tests", "_test"),
         tools=("pybind11-config", "numpy-config", str(blas / "pkg-config")),
     )  # fmt: skip
     return [built / "lib.a", blas / "lib" / "libopenblas.a"]
 
 
 def python_source(toolchain: Toolchain) -> Path:
-    source = toolchain.fetch(*SCIPY) / "scipy"
+    source = toolchain.fetch(*SCIPY)
     made = {
         "version.py": f'version = full_version = short_version = "{VERSION}"\ngit_revision = ""\nrelease = True\n',
-        "__config__.py": "def show(mode=None): return {}\n",
+        "__config__.py": "BLAS = {'cython blas ilp64': False, 'has ilp64': False}\n"
+        "CONFIG = {'Build Dependencies': {'blas': BLAS, 'lapack': BLAS}}\n"
+        "def show(mode=None): return CONFIG\n",
     }
 
     def copy(folder: Path) -> None:
         code = shutil.ignore_patterns("tests", "*.build", "*.pyx*", "*.pxd", "*.pyf*", "*.f", "*.in", "odrpack", "*.cxx", "*.hh")
-        shutil.copytree(source, folder / "scipy", ignore=code)
+        shutil.copytree(source / "scipy", folder / "scipy", ignore=code)
+        for name, place in EXTERNAL.items():
+            target = folder / "scipy" / "_external" / name
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(source / place, target, ignore=code)
         for name, text in made.items():
             (folder / "scipy" / name).write_text(text)
 
-    return toolchain.cached("scipy-source", [VERSION, *made.values()], copy)
+    return toolchain.cached("scipy-source", [VERSION, *made.values(), *EXTERNAL.values()], copy)
 
 
 RECIPE = Recipe(
     name="scipy",
-    modules=meson.starts("scipy", MODULES),
+    modules={MOVED.get(name, name): start for name, start in meson.starts("scipy", MODULES).items()},
     python=python_source,
     compile=compile_scipy,
     link=numpy.RECIPE.link,

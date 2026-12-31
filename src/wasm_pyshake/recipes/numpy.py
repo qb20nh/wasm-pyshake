@@ -58,12 +58,12 @@ def python_source(toolchain: Toolchain) -> Path:
     }
 
     def copy(folder: Path) -> None:
-        unwanted = shutil.ignore_patterns("tests", "f2py", "distutils", "code_generators", "_build_utils", "_examples")
+        unwanted = shutil.ignore_patterns("tests", "code_generators", "_build_utils", "_examples")
         shutil.copytree(source, folder / "numpy", ignore=unwanted)
         for name, text in made.items():
             (folder / "numpy" / name).write_text(text)
 
-    return toolchain.cached("numpy-source", [VERSION, *made.values()], copy)
+    return toolchain.cached("numpy-source", [VERSION, "all", *made.values()], copy)
 
 
 RECIPE = Recipe(
