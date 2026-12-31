@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
 
+from wasm_pyshake.wasm import close
+
 EMSDK = "5.0.3"
 EMSDK_SHA = "9a44a58bca0a3ea594ea7340d9a726cb58c772144dd37406d1c4e921823a75eb"
 GITHUB = "https://github.com"
@@ -122,6 +124,14 @@ class Toolchain:
 
         return self.cached(name, key, build) / "lib.a"
 
+
+    def merge(self, target: Path, parts: list[str | Path], keep: str = "PyInit_") -> Path:
+        """One object with all of an extension module, like the shared library that it
+        normally is: nobody else can see anything in it but its start function."""
+        flags = [*COMMON, "-O3", "-fwasm-exceptions"]
+        self.run("emcc", "-r", *flags, *parts, "-o", target, log=f"merge-{target.stem[-60:]}")
+        target.write_bytes(close(target.read_bytes(), keep))
+        return target
 
     def renames(self, prefix: str, archive: Path) -> Path:
         """A header that gives everything in a library other names.

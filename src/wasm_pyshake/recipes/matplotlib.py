@@ -30,7 +30,7 @@ KIWISOLVER = (
 )
 MODULES = """
     backends._backend_agg _c_internal_utils ft2font _image _path _qhull _tri
-""".split()
+"""
 
 
 # A module's C++ objects are normally made when Python loads it. In a single file all of
@@ -100,7 +100,7 @@ def python_files(archive: tuple[str, str, str], folder: str, made: dict[str, str
 RECIPES = [
     Recipe(
         name="contourpy",
-        modules={"contourpy._contourpy": "PyInit__contourpy"},
+        modules=meson.starts("contourpy", "_contourpy", "src"),
         python=python_files(CONTOURPY, "lib", {"contourpy/util/_build_config.py": "def build_config(): return {}\n"}),
         compile=compile_contourpy,
         link=CPP,
@@ -115,7 +115,7 @@ RECIPES = [
     ),
     Recipe(
         name="matplotlib",
-        modules={f"matplotlib.{name}": f"PyInit_{name.rpartition('.')[2]}" for name in MODULES},
+        modules=meson.starts("matplotlib", MODULES, "src"),
         python=python_files(
             MATPLOTLIB,
             "lib",

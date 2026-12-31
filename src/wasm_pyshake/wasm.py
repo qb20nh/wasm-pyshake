@@ -156,3 +156,52 @@ def write_memory(memory: bytes) -> tuple[int, bytes]:
         segments.append(b"\0\x41" + signed(position) + b"\x0b" + unsigned(len(data)) + data)
         position = end
     return len(segments), unsigned(len(segments)) + b"".join(segments)
+
+
+# In the symbols of an object file: https://github.com/WebAssembly/tool-conventions
+SYMBOLS, COMDAT = 8, 7
+BINDING, LOCAL, UNDEFINED, OWN_NAME = 0x03, 0x02, 0x10, 0x40
+
+
+def close(wasm: bytes, keep: str) -> bytes:
+    """An object file whose symbols only it can use, except those that start with ``keep``.
+
+    Two files can then have different things with the same name, as shared libraries can.
+    """
+    parts = []
+    for number, body in sections(wasm):
+        reader = Reader(body)
+        if number == CUSTOM and reader.text() == "linking":
+            head = body[: reader.position]
+            result = unsigned(reader.unsigned())  # the version
+            while reader.position < len(body):
+                kind, inner = reader.byte(), reader.take(reader.unsigned())
+                if kind == SYMBOLS:
+                    inner = _close_symbols(inner, keep)
+                if kind != COMDAT:  # That is for things that files share by their names.
+                    result += bytes([kind]) + unsigned(len(inner)) + inner
+            body = head + result
+        parts.append((number, body))
+    return join(parts)
+
+
+def _close_symbols(body: bytes, keep: str) -> bytes:
+    reader = Reader(body)
+    count = reader.unsigned()
+    result = unsigned(count)
+    for _ in range(count):
+        kind, flags = reader.byte(), reader.unsigned()
+        start = reader.position
+        name = ""
+        if kind == 1:  # data
+            name = reader.text()
+            if not flags & UNDEFINED:
+                reader.unsigned(), reader.unsigned(), reader.unsigned()
+        else:
+            reader.unsigned()
+            if kind != 3 and (not flags & UNDEFINED or flags & OWN_NAME):
+                name = reader.text()
+        if not flags & UNDEFINED and kind != 3 and not name.startswith(keep):
+            flags = flags & ~BINDING | LOCAL
+        result += bytes([kind]) + unsigned(flags) + body[start : reader.position]
+    return result

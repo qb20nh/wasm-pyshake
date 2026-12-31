@@ -2,28 +2,39 @@
 
 Meson runs as it would for any other machine, with two changes. The compiler gets the
 headers of the Python in the build, instead of those of the Python that runs Meson. And
-extension modules do not become shared libraries: what would go into one is written
-down, and goes into an archive for the only link that there is.
+extension modules do not become shared libraries, but objects for the only link that there is.
+Like in shared libraries, nothing in one of them can clash with another one.
 """
 
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from wasm_pyshake import wasm
 from wasm_pyshake.toolchain import COMMON, Toolchain
 
 COMPILER = '''#!{python}
-import os, sys
+import os, re, shlex, sys
 tool, flags, include = {tool!r}, {flags!r}, {include!r}
-arguments = [a for a in sys.argv[1:] if not (a.startswith(("-I", "-isystem")) and "/include/python3." in a)]
+arguments = []
+for argument in sys.argv[1:]:
+    # A long command has its arguments in a file.
+    arguments += shlex.split(open(argument[1:]).read()) if argument.startswith("@") else [argument]
+arguments = [a for a in arguments if not (a.startswith(("-I", "-isystem")) and "/include/python3." in a)]
 # There are no threads, and what they need is not supported.
 arguments = [a for a in arguments if a != "-pthread"]
 # These are for the Python that runs Meson. The sizes of types are other ones here.
 arguments = [a for a in arguments if not a.endswith("site-packages/numpy/_core/include")]
+# Two packages can have modules with the same name, which start with a function of that name.
+if "-o" in arguments:
+    module = re.match(r"(.*)\\.cpython-[^/]*\\.so\\.p/", arguments[arguments.index("-o") + 1])
+    if module:
+        name = module[1].split("/")[-1]
+        arguments.append("-DPyInit_" + name + "=PyInit_" + module[1].replace("/", "_"))
 if "-shared" in arguments:
     target = arguments[arguments.index("-o") + 1]
     parts = [os.path.abspath(a) for a in arguments if a.endswith((".o", ".a")) and a != target]
@@ -32,6 +43,20 @@ if "-shared" in arguments:
 else:
     os.execvp(tool, [tool, *flags, *arguments, *include])
 '''
+
+
+def starts(package: str, places: str, folder: str | None = None) -> dict[str, str]:
+    """The start function of each module of a package.
+
+    Args:
+        places: names of modules in the package
+        folder: where the package's Meson files build all of them, if that is another place
+    """
+    result = {}
+    for place in places.split():
+        path = f"{folder}.{place.rpartition('.')[2]}" if folder else f"{package}.{place}"
+        result[f"{package}.{place}"] = f"PyInit_{path.replace('.', '_')}"
+    return result
 
 
 def build(
@@ -58,17 +83,17 @@ def build(
         own.mkdir()
         found = {}
         for tool in ("meson", "ninja", "cython", *tools):
-            path = shutil.which(tool, path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
+            path = tool if "/" in tool else shutil.which(tool, path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
             if not path:
                 sys.exit(f"Building {name} needs {tool}: install wasm-pyshake[{name}]")
-            found[tool] = path
+            found[Path(tool).name] = path
         for tool, extra in (("emcc", []), ("em++", ["-fwasm-exceptions"])):
             text = COMPILER.format(
                 python=sys.executable, tool=tool, flags=[*COMMON, *extra], include=[f"-I{path}" for path in include]
             )
             (own / tool).write_text(text)
             (own / tool).chmod(0o755)
-        others = "\n".join(f"{tool} = '{found[tool]}'" for tool in tools)
+        others = "\n".join(f"{name} = '{found[name]}'" for name in (Path(tool).name for tool in tools))
         (folder / "cross.ini").write_text(f"""
 [binaries]
 c = '{own / "emcc"}'
@@ -99,8 +124,10 @@ longdouble_format = 'IEEE_QUAD_LE'
         targets = {line.partition(":")[0] for line in lines if ".so:" in line}
         targets = {t for t in targets if ".so.p/" not in t and not any(word in t for word in skip)}
         toolchain.run(found["ninja"], "-C", work, *sorted(targets), log=f"{name}-build", PATH=path)
-        parts = {part: None for target in sorted(targets) for part in (work / target).read_text().split("\n")}
-        archive(toolchain, name, list(map(Path, parts)), folder / "lib.a")
+        parts = {target: (work / target).read_text().split("\n") for target in sorted(targets)}
+        with ThreadPoolExecutor(toolchain.jobs) as pool:
+            modules = list(pool.map(lambda item: toolchain.merge(work / f"{item[0].replace('/', '_')}.o", item[1]), parts.items()))
+        toolchain.run("emar", "rcs", folder / "lib.a", *modules, log=f"{name}-ar")
         for file in [*work.rglob("*.py"), *work.rglob("*.h")]:
             if not any(part.startswith("meson-") for part in file.parts):
                 target = folder / ("python" if file.suffix == ".py" else "include") / file.relative_to(work)
@@ -109,14 +136,5 @@ longdouble_format = 'IEEE_QUAD_LE'
         shutil.rmtree(work)
 
     # The name of the source folder has its version.
-    key = [source.name, COMPILER, *COMMON, *options, *skip, *tools, *map(str, include), Path(__file__).read_bytes()]
+    key = [source.name, COMPILER, *COMMON, *options, *skip, *tools, *map(str, include), Path(__file__).read_bytes(), Path(wasm.__file__).read_bytes()]
     return toolchain.cached(name, key, make)
-
-
-def archive(toolchain: Toolchain, name: str, parts: list[Path], target: Path) -> None:
-    """One archive with these objects, and with what is in these archives."""
-    commands = [f"CREATE {target}"]
-    commands += [f"{'ADDLIB' if part.suffix == '.a' else 'ADDMOD'} {part}" for part in parts]
-    script = target.with_suffix(".mri")
-    script.write_text("\n".join([*commands, "SAVE", "END"]) + "\n")
-    toolchain.run("sh", "-c", f"llvm-ar -M < {shlex.quote(str(script))}", log=f"{name}-ar")

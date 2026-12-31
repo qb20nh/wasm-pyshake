@@ -20,7 +20,7 @@ MODULES = """
     _core._multiarray_umath fft._pocketfft_umath linalg._umath_linalg linalg.lapack_lite
     random._bounded_integers random._common random._generator random._mt19937 random._pcg64
     random._philox random._sfc64 random.bit_generator random.mtrand
-""".split()
+"""
 
 
 def compile_numpy(toolchain: Toolchain, include: list[Path]) -> list[Path]:
@@ -68,7 +68,7 @@ def python_source(toolchain: Toolchain) -> Path:
 
 RECIPE = Recipe(
     name="numpy",
-    modules={f"numpy.{name}": f"PyInit_{name.rpartition('.')[2]}" for name in MODULES},
+    modules=meson.starts("numpy", MODULES),
     python=python_source,
     compile=compile_numpy,
     # Some of it is written in C++.
