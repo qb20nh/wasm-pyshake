@@ -784,3 +784,22 @@ def test_shaking_again_reuses_what_it_worked_out(monkeypatch):
     # Only the module where something else ran is worked out again.
     assert "return 1" not in texts(ran - {("other", "one", 1)})["other"]
     assert {*sources.values()} & {*read} == {sources["other"]}
+
+
+@pytest.mark.parametrize("load, base", [
+    ("import typing as t", "t.NamedTuple"), ("from typing import NamedTuple as N", "N"), ("import typing", "typing.NamedTuple"),
+    ("from typing import NamedTuple, Generic, TypeVar\nT = TypeVar('T')", "NamedTuple, Generic[T]"),
+])  # fmt: skip
+def test_named_tuples_keep_their_fields_whatever_typing_is_called(load, base):
+    source = f"{load}\nclass Q({base}):\n    a: int\n    b: str = 'b'\ndef run(x): return Q(x), Q(x, 2).b, Q._fields\n"
+    assert_same(source, 1)
+
+
+def test_typed_dictionaries_become_dictionaries_whatever_typing_is_called():
+    result = assert_same("""
+        import typing as t
+        class D(t.TypedDict):
+            a: int
+        def run(x): return t.cast(D, D(a=x))
+    """, 1)
+    assert "typing" not in result.modules

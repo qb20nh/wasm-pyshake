@@ -31,6 +31,10 @@ KNOWN_CONDITIONS = {
 KNOWN_NAMES = {"sys.platform": "emscripten", "os.name": "posix"}
 
 
+# What means something to type checkers, but little to a running program.
+TYPING = ("NamedTuple", "TypedDict", "Generic", "Protocol", "cast")
+
+
 @dataclass(frozen=True)
 class Options:
     """What the program looks at, and must therefore stay."""
@@ -62,6 +66,19 @@ def last_name(node: ast.expr) -> str:
     if isinstance(node, ast.Call):
         node = node.func
     return ast.unparse(node).split(".")[-1]
+
+
+def typing_names(tree: ast.Module) -> dict[str, str]:
+    """What a module calls the things in ``typing``, such as ``t.Generic`` or ``NT``."""
+    names = {f"typing.{name}": name for name in TYPING} | {name: name for name in TYPING}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ("typing", "typing_extensions"):
+                    names |= {f"{alias.asname or alias.name}.{name}": name for name in TYPING}
+        elif isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
+            names |= {alias.asname or alias.name: alias.name for alias in node.names if alias.name in TYPING}
+    return names
 
 
 def own_nodes(body: list) -> Iterator[ast.AST]:
@@ -110,8 +127,13 @@ def known_value(test: ast.expr) -> bool | None:
 class Simplify(ast.NodeTransformer):
     """Drop type information and docstrings, and expand generated classes."""
 
-    def __init__(self, options: Options):
+    def __init__(self, options: Options, typing: dict[str, str]):
         self.options = options
+        self.typing = typing
+
+    def bases(self, node: ast.ClassDef) -> list[str]:
+        plain = [base.value if isinstance(base, ast.Subscript) else base for base in node.bases]
+        return [self.typing.get(ast.unparse(base), "") for base in plain]
 
     def visit_FunctionDef(self, node):
         # Whether to keep this depends on who reads it: see ``settle_docstrings``.
@@ -135,14 +157,14 @@ class Simplify(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node):
-        if [ast.unparse(base) for base in node.bases] in (["TypedDict"], ["typing.TypedDict"]):
+        if self.bases(node) == ["TypedDict"]:
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
             expand_dataclass(node, self.options)
-            expand_named_tuple(node)
+            expand_named_tuple(node, self.bases(node))
         self.generic_visit(node)
         if not self.options.annotations:
-            drop_type_bases(node)
+            drop_type_bases(node, self.bases(node))
         if not self.options.docstrings:
             drop_docstring(node)
         node.body = node.body or [ast.Pass()]
@@ -182,7 +204,7 @@ class Simplify(ast.NodeTransformer):
 
     def visit_Call(self, node):
         self.generic_visit(node)
-        if ast.unparse(node.func) in ("cast", "typing.cast") and len(node.args) == 2:
+        if self.typing.get(ast.unparse(node.func)) == "cast" and len(node.args) == 2:
             return node.args[1]
         return node
 
@@ -200,7 +222,7 @@ def is_entry_mark(decorator: ast.expr) -> bool:
     )
 
 
-def drop_type_bases(node: ast.ClassDef) -> None:
+def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
     """Remove ``Generic`` and ``Protocol``, which only mean something to type checkers.
 
     Checking against a protocol does need them.
@@ -210,9 +232,8 @@ def drop_type_bases(node: ast.ClassDef) -> None:
     if node.name == "Protocol":
         return  # In ``typing`` itself, which looks for this base.
     kept, subscripted = [], False
-    for base in node.bases:
-        plain = base.value if isinstance(base, ast.Subscript) else base
-        if ast.unparse(plain) in ("Generic", "Protocol", "typing.Generic", "typing.Protocol"):
+    for base, name in zip(node.bases, names, strict=True):
+        if name in ("Generic", "Protocol"):
             subscripted |= isinstance(base, ast.Subscript)
         else:
             kept.append(base)
@@ -381,23 +402,26 @@ from _collections import _tuplegetter
     return parse_statements(source)
 
 
-def expand_named_tuple(node: ast.ClassDef) -> None:
-    if [ast.unparse(base) for base in node.bases] not in (["NamedTuple"], ["typing.NamedTuple"]):
+def expand_named_tuple(node: ast.ClassDef, names: list[str]) -> None:
+    if "NamedTuple" not in names:
         return
-    fields = class_fields(node)
-    if fields is None:
+    fields = class_fields(node) if set(names) <= {"NamedTuple", "Generic"} else None
+    if fields is None:  # ``typing`` does it when the program runs, and looks at these.
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign):
+                item.needed = True
         return
     defaults = [
         ast.Assign([ast.Name(name, ast.Store())], value) for name, value in fields if value
     ]
     own = [item for item in without_fields(node, fields) if not isinstance(item, ast.Pass)]
-    names = {item.name for item in own if isinstance(item, FUNCTIONS)}
+    present = {item.name for item in own if isinstance(item, FUNCTIONS)}
     made = [
         item
         for item in named_tuple_methods(fields)
-        if getattr(item, "name", "") not in names
+        if getattr(item, "name", "") not in present
     ]
-    node.bases = [ast.Name("tuple", ast.Load())]
+    node.bases[names.index("NamedTuple")] = ast.Name("tuple", ast.Load())
     node.body = [*place(defaults, node), *place(made, node), *own]
 
 
@@ -493,7 +517,8 @@ def compile_pattern(pattern: str | bytes) -> str:
 
 
 def simplify(source: str, options: Options) -> ast.Module:
-    tree = Simplify(options).visit(ast.parse(source))
+    tree = ast.parse(source)
+    tree = Simplify(options, typing_names(tree)).visit(tree)
     if not options.docstrings and ast.get_docstring(tree, clean=False) is not None:
         tree.body = tree.body[1:]
     for node in ast.walk(tree):
