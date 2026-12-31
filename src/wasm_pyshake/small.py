@@ -29,6 +29,9 @@ OPTIMISE = ["--mvp-features", *(f"--enable-{name}" for name in FEATURES), "-g"]
 REPORTERS = {"pyshake_stop", "pyshake_left_out"}
 # How often to look for more unused code, which each optimisation can uncover.
 PASSES = 3
+# How often to look for what else the inputs need, and how many of them look first.
+ATTEMPTS = 30
+SCOUTS = 16
 FULL = ("full.wasm", "full.bin")
 SMALL = ("runtime.wasm", "app.bin")
 
@@ -130,27 +133,35 @@ class SmallBuild:
         if not self.new:
             return []
         self._find_functions()
-        self._shake(self.functions)
         start = len(self.inputs)
         self.inputs += self.new
         self.new = []
-        outcomes = self._mark(list(range(start, len(self.inputs))))
-        waiting = [i for i, outcome in outcomes.items() if outcome.missing]
-        for _ in range(20):
-            if not waiting:
-                break
-            # Once more, with the names of the functions that were left out.
-            self._shake(self.functions, named=True)
-            calls = [self.inputs[i] for i in waiting]
-            self._learn(run(self.folder, (self.marking, "app.bin"), calls).outcomes)
-            self._shake(self.functions)
+        outcomes: dict[int, Outcome] = {}
+        waiting = list(range(start, len(self.inputs)))
+        for _ in range(ATTEMPTS):
+            # Most inputs need the same things, so a few of them can tell first.
+            self._learn_from(waiting[:: len(waiting) // SCOUTS + 1])
             # Other functions can change how the program starts: mark that again too.
             outcomes |= self._mark(sorted({0, *waiting}))
             waiting = [i for i in waiting if outcomes[i].missing]
+            if not waiting:
+                break
         else:
             raise SystemExit(f"The program needs other names every time it runs: {outcomes[waiting[0]].missing}")
         self.outcomes += [outcomes[i] for i in range(start, len(self.inputs))]
         return self.outcomes[start:]
+
+    def _learn_from(self, numbers: list[int]) -> None:
+        """Note what the inputs with these numbers need, until they have it all."""
+        for _ in range(ATTEMPTS):
+            # With the names of the functions that were left out.
+            self._shake(self.functions, named=True)
+            outcomes = run(self.folder, (self.marking, "app.bin"), [self.inputs[i] for i in numbers]).outcomes
+            self._learn(outcomes)
+            numbers = [i for i, outcome in zip(numbers, outcomes, strict=True) if outcome.missing]
+            if not numbers:
+                break
+        self._shake(self.functions)
 
     def _find_functions(self) -> None:
         """Note the Python functions that run, and the names that the program makes up."""
