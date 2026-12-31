@@ -155,21 +155,30 @@ def fixed_source(toolchain: Toolchain) -> Path:
 
 
 def compile_pillow(toolchain: Toolchain, include: list[Path]) -> list[Path]:
-    freetype, webp = toolchain.fetch(*FREETYPE), toolchain.fetch(*WEBP)
+    webp = toolchain.fetch(*WEBP)
+    original = toolchain.fetch(*FREETYPE)
+    # This file takes back the name that ``renames`` gives this function.
+    old = "#  undef FT_MulFix\n"
+    calc = replace_once((original / "src/base/ftcalc.c").read_text(), old, f"{old}#  define FT_MulFix PIL_FT_MulFix\n")
+
+    def copy(folder: Path) -> None:
+        shutil.copytree(original, folder, dirs_exist_ok=True)
+        (folder / "src/base/ftcalc.c").write_text(calc)
+
+    freetype = toolchain.cached("freetype-source", [FREETYPE[0], calc], copy)
     source = fixed_source(toolchain)
-    fonts = toolchain.compile(
-        "freetype",
-        ["-O3", f"-I{freetype / 'include'}", "-DFT2_BUILD_LIBRARY"],
-        [freetype / "src" / f"{name}.c" for name in FREETYPE_SOURCES],
-        freetype,
-    )
+    options = ["-O3", f"-I{freetype / 'include'}", "-DFT2_BUILD_LIBRARY"]
+    files = [freetype / "src" / f"{name}.c" for name in FREETYPE_SOURCES]
+    # Matplotlib has a copy with other settings, and both go into the same file.
+    own_names = toolchain.renames("PIL", toolchain.compile("freetype", options, files, freetype))
+    fonts = toolchain.compile("freetype", [*options, "-include", str(own_names)], files, freetype)
     codec = toolchain.compile(
         "webp",
         ["-O3", f"-I{webp}"],
         sorted([*webp.glob("src/[demu]*/*.c"), *webp.glob("sharpyuv/*.c")]),
         webp,
     )
-    flags = ["-O3", *(f"-I{path}" for path in include), f"-I{freetype / 'include'}"]
+    flags = ["-O3", *(f"-I{path}" for path in include), f"-I{freetype / 'include'}", "-include", str(own_names)]
     flags += [f"-I{webp / 'src'}", f"-I{source / 'libImaging'}", f'-DPILLOW_VERSION="{VERSION}"']
     names = "_imaging _imagingft _imagingmath _imagingmorph decode encode map display outline path"
     files = [source / f"{name}.c" for name in names.split()]

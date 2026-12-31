@@ -123,6 +123,23 @@ class Toolchain:
         return self.cached(name, key, build) / "lib.a"
 
 
+    def renames(self, prefix: str, archive: Path) -> Path:
+        """A header that gives everything in a library other names.
+
+        Two packages can have the same library with other settings. Normally each
+        keeps its own, but the linker would take the first one for both.
+        """
+        text = archive.read_bytes()
+
+        def build(folder: Path) -> None:
+            self.run("llvm-nm", "--defined-only", "--extern-only", "--just-symbol-name", archive, log=f"{prefix}-names")
+            lines = (self.work / f"{prefix}-names.log").read_text().split("\n")
+            names = sorted({line for line in lines if line.isidentifier()})
+            (folder / "names.h").write_text("".join(f"#define {name} {prefix}_{name}\n" for name in names))
+
+        return self.cached(f"{prefix}-names", [text], build) / "names.h"
+
+
 def _without_top_folder(files: tarfile.TarFile) -> list[tarfile.TarInfo]:
     members = []
     for member in files:

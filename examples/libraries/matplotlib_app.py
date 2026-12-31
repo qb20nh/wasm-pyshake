@@ -9,6 +9,7 @@ from wasm_pyshake import entry
 
 matplotlib.use("agg")
 matplotlib.rcParams["svg.hashsalt"] = "chart"  # The same names in the file every time.
+matplotlib.rcParams["font.family"] = "DejaVu Sans"  # A browser has no other fonts for it.
 
 from matplotlib.figure import Figure  # noqa: E402
 
@@ -22,7 +23,7 @@ NUMBER = st.integers(-100, 100).map(lambda n: n / 4)
     format=st.sampled_from(["svg", "rgba"]),
 )
 def chart(values, kind, title, format):
-    figure = Figure(figsize=(4, 3), dpi=80)
+    figure = Figure(figsize=(4, 3), dpi=80, layout="tight")
     axes = figure.add_subplot()
     x = range(len(values))
     match kind:
