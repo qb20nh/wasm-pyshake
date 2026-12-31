@@ -13,6 +13,7 @@ from wasm_pyshake.whole import build_whole
 pytestmark = pytest.mark.slow
 
 SOURCE = '''
+import functools
 import gc
 import importlib
 import math
@@ -45,6 +46,10 @@ class Colour(enum.Enum):
 
     def label(self):
         return self.name.lower()
+
+
+def described():
+    "What it does"
 
 
 def handler_a(x):
@@ -113,6 +118,13 @@ def run(way, x):
             node.self = node
             del node
             return str(gc.collect() > 0)
+        case "docstring":
+            return str(described.__doc__)
+        case "copied docstring":
+            return str(functools.wraps(described)(lambda: 1).__doc__)
+        case "docstring in an object":
+            holder = functools.wraps(described)(types.SimpleNamespace())
+            return holder.__doc__
         case "upper":
             return "straße".upper() + "x" * x
 '''
@@ -157,7 +169,8 @@ def test_measured_inputs_need_only_the_small_build(built):
     ("hasattr", 0, "True"), ("import", 0, "5"), ("collect", 0, "True"), ("upper", 1, "STRASSEx"),
     ("plain", 10**30, str(10**30 + 1)), ("module", 0, "found"),
     ("methods", 1, "shape"), ("function name", 0, "handler_a"), ("same", 0, "False"),
-    ("set attribute", 0, "kept"),
+    ("set attribute", 0, "kept"), ("docstring", 0, "What it does"), ("copied docstring", 0, "What it does"),
+    ("docstring in an object", 0, "What it does"),
     ("is function", 0, "True"), ("enum", 1, "RED,BLUE"), ("enum", 0, "red"),
 ])  # fmt: skip
 def test_missing_code_reruns_with_the_full_build(built, way, x, result):
@@ -211,13 +224,13 @@ def test_learning_an_input_makes_the_small_build_enough(toolchain, built, tmp_pa
         toolchain, Entry("paths_app", "run", None, {}), [folder], [], tmp_path_factory.mktemp("again")
     )
     small = SmallBuild(toolchain, whole)
-    ways = ["getattr", "swallowed", "hasattr", "import", "c", "collect"]
+    ways = ["getattr", "swallowed", "hasattr", "import", "c", "collect", "docstring", "copied docstring"]
     small.add([call("plain", 1), *(call(way, 2) for way in ways)])
     small.measure()
     small.write(insurance=0)
     found = outcome(whole.folder, *(call(way, 2) for way in ways))
     assert [item.missing for item in found] == [None] * len(ways)
-    assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True"]
+    assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True", "What it does", "What it does"]
 
 
 @pytest.fixture(scope="module")

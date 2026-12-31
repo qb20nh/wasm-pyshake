@@ -78,3 +78,15 @@ test("code after a call that did not return is left out", { skip }, () => {
   assert.equal(start(small).f(5), 5);
   assert.ok(small.length < wasm.length && !constants(small).includes(77));
 });
+
+test("C++ exceptions can be read, marked and stripped", { skip }, () => {
+  const wasm = assemble(`(module (tag $e (param i32)) (memory (export "memory") 1) (func (export "f") (param $x i32) (result i32)
+    (try (result i32) (do (if (local.get $x) (then (throw $e (local.get $x)))) (i32.const 1))
+      (catch $e (i32.const 5) (i32.add)) (catch_all (i32.const 9)))))`);
+  const run = (file) => new WebAssembly.Instance(new WebAssembly.Module(file), {}).exports;
+  const marked = run(instrument(wasm));
+  assert.equal(marked.f(2), 7);
+  assert.equal(marked.f(0), 1);
+  const small = strip(wasm, new Uint8Array(marked.cov.buffer).slice(0, owners(wasm).length));
+  assert.equal(run(small).f(2), 7);
+});

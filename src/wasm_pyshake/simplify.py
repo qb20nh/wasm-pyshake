@@ -74,6 +74,11 @@ def own_nodes(body: list) -> Iterator[ast.AST]:
             stack.extend(ast.iter_child_nodes(node))
 
 
+def docstring(node) -> list[ast.stmt]:
+    """The statement with the docstring of a function, if it has one."""
+    return node.body[:1] if ast.get_docstring(node, clean=False) is not None else []
+
+
 def drop_docstring(node) -> None:
     if ast.get_docstring(node, clean=False) is not None:
         node.body = node.body[1:] or [ast.Pass()]
@@ -109,14 +114,16 @@ class Simplify(ast.NodeTransformer):
         self.options = options
 
     def visit_FunctionDef(self, node):
+        # Whether to keep this depends on who reads it: see ``settle_docstrings``.
+        described = docstring(node)
+        node.body = node.body[len(described) :]
         self.generic_visit(node)
+        node.body = described + node.body
         if not self.options.annotations:
             node.returns = None
             for argument in ast.walk(node.args):
                 if isinstance(argument, ast.arg):
                     argument.annotation = None
-        if not self.options.docstrings:
-            drop_docstring(node)
         # Signatures written only for type checkers.
         if any(last_name(item) == "overload" for item in node.decorator_list):
             return None

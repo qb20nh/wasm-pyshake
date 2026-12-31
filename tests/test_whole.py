@@ -91,3 +91,20 @@ def run(x):
         "False", "False", "False", "False", missing, missing, missing, missing, missing, missing, missing,
         missing, missing, "'/tmp/a'", "'/'", "OSError", "False", "None",
     ]  # fmt: skip
+
+
+def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("clock")
+    (folder / "clock_app.py").write_text("""
+import datetime, os, random, time
+def run(x):
+    return repr([time.time(), time.monotonic(), time.time(), datetime.datetime.now(), time.localtime().tm_hour, time.tzname, os.urandom(9), os.urandom(9), random.random()])
+""")
+    build_whole(toolchain, Entry("clock_app", "run", None, {}), [folder], [], folder / "out")
+    one, two = (run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes[0].result for _ in range(2))
+    assert one == two
+    values = eval(one, {"datetime": __import__("datetime")})
+    first, _, later = values[:3]
+    assert values[-3] != values[-2]
+    assert first < later < first + 1
+    assert "datetime.datetime(2025, 1, 1, 0, 0" in one and "'UTC'" in one

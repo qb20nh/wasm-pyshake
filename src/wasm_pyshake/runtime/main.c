@@ -173,6 +173,71 @@ static PyObject *make_stand_ins(PyObject *self, PyObject *names) {
 }
 static PyMethodDef stand_ins_method = {"__stand_ins__", make_stand_ins, METH_O, NULL};
 
+/* The build puts this in the place of a docstring that no measurement read. */
+static int is_left_out(PyObject *text) {
+    return text && PyUnicode_CheckExact(text) && PyUnicode_GET_LENGTH(text) == 1 && PyUnicode_READ_CHAR(text, 0) == 0;
+}
+
+static PyObject *plain_docstring; /* the attribute that functions have for it */
+
+static PyObject *get_docstring(PyObject *self, void *unused) {
+    PyObject *value = Py_TYPE(plain_docstring)->tp_descr_get(plain_docstring, self, (PyObject *)Py_TYPE(self));
+    /* While a build looks for what is read, note all of them. */
+    int lost = is_left_out(value);
+    if (!lost && (!ran || value == Py_None)) {
+        return value;
+    }
+    PyFrameObject *frame = PyEval_GetFrame();
+    if (frame) {
+        PyCodeObject *caller = PyFrame_GetCode(frame);
+        /* Other objects would give the mark to anyone who asks. */
+        PyObject *copy = PyUnicode_EqualToUTF8(caller->co_name, "update_wrapper")
+                         ? PyFrame_GetVarString(frame, "wrapper") : NULL;
+        int copies = copy && PyFunction_Check(copy);
+        PyErr_Clear();
+        Py_XDECREF(copy);
+        Py_DECREF(caller);
+        if (copies) {
+            return value; /* The copy stops as well, if anyone reads it. */
+        }
+    }
+    /* Such a copy belongs to another function. */
+    PyObject *owner = self, *wrapped;
+    while (PyFunction_Check(owner) && ((PyFunctionObject *)owner)->func_dict
+           && (wrapped = PyDict_GetItemString(((PyFunctionObject *)owner)->func_dict, "__wrapped__"))) {
+        owner = wrapped;
+    }
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GetCode(PyFunction_Check(owner) ? owner : self);
+    PyObject *what = PyBytes_FromFormat("%s\t%s\t%d", PyUnicode_AsUTF8(code->co_filename),
+                                        PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
+    if (!ran) {
+        pyshake_stop("docstring ", PyBytes_AS_STRING(what));
+    }
+    PyDict_SetItem(ran, what, Py_None);
+    Py_DECREF(what);
+    if (!lost) {
+        return value;
+    }
+    Py_DECREF(value);
+    Py_RETURN_NONE;
+}
+
+static int set_docstring(PyObject *self, PyObject *value, void *unused) {
+    return Py_TYPE(plain_docstring)->tp_descr_set(plain_docstring, self, value);
+}
+
+static PyGetSetDef docstring_attribute = {"__doc__", get_docstring, set_docstring, NULL, NULL};
+
+static void watch_docstrings(void) {
+    PyObject *members = PyType_GetDict(&PyFunction_Type);
+    plain_docstring = Py_NewRef(PyDict_GetItemString(members, "__doc__"));
+    PyObject *own = PyDescr_NewGetSet(&PyFunction_Type, &docstring_attribute);
+    PyDict_SetItemString(members, "__doc__", own);
+    PyType_Modified(&PyFunction_Type);
+    Py_DECREF(own);
+    Py_DECREF(members);
+}
+
 EMSCRIPTEN_KEEPALIVE const char *missing_name(void) { return missing; }
 
 /* The first address that the program has not used yet. */
@@ -197,13 +262,18 @@ static int note_call(PyObject *unused, PyFrameObject *frame, int event, PyObject
 EMSCRIPTEN_KEEPALIVE void record_functions(void) { ran = Py_True; }
 
 /* A line with module, name and first line of every function that ran, one with an
- * empty name for every line that ran, and one with a question mark and a name for
+ * empty name for every line that ran, one with an exclamation mark and the same for
+ * every docstring that was read but is not there, and one with a question mark and a name for
  * every name that was missing. */
 EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
     PyEval_SetTrace(NULL, NULL);
     PyObject *lines = PyBytes_FromString(""), *key, *value;
     Py_ssize_t position = 0;
     while (PyDict_Next(ran, &position, &key, &value)) {
+        if (PyBytes_Check(key)) {
+            PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat("!%s\n", PyBytes_AS_STRING(key)));
+            continue;
+        }
         if (value == Py_None) {
             PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat("?%s\n", PyUnicode_AsUTF8(key)));
             continue;
@@ -286,17 +356,20 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
         return ERROR;
     }
     PyConfig_Clear(&config);
+    if (ran) {
+        ran = PyDict_New();
+    }
     PyObject *builtins = PyEval_GetFrameBuiltins();
     PyObject *method = PyCFunction_New(&left_out_method, NULL);
     PyDict_SetItemString(builtins, left_out_method.ml_name, method);
     Py_DECREF(method);
     PyType_Ready(&stand_in_type);
+    watch_docstrings();
     method = PyCFunction_New(&stand_ins_method, NULL);
     PyDict_SetItemString(builtins, stand_ins_method.ml_name, method);
     Py_DECREF(method);
     Py_DECREF(builtins);
     if (ran) {
-        ran = PyDict_New();
         PyEval_SetTrace(note_call, NULL);
     }
     PyObject *module = PyImport_ImportModule(module_name);

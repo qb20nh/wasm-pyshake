@@ -75,6 +75,7 @@ class Measured:
     first: list[int]  # for each block, the first call that ran it
     functions: set[tuple[str, str, int]]
     lines: set[tuple[str, int]]
+    docs: set[tuple[str, str, int]]  # functions whose docstring was read
     used: bytes  # a note for each byte of data, see node.js
     names: set[str]  # that the program asked for, but that were left out
 
@@ -135,6 +136,7 @@ def run(
     ran: set[tuple[str, str, int]] = set()
     lines: set[tuple[str, int]] = set()
     names: set[str] = set()
+    docs: set[tuple[str, str, int]] = set()
     notes = b""
     for number, (own, marks, text, bytes_used) in enumerate(parts):
         notes = bytes(map(max, notes, bytes_used)) if notes and bytes_used else notes or bytes_used
@@ -151,12 +153,15 @@ def run(
             if line.startswith("?"):
                 names.add(line[1:])
                 continue
-            module, name, number_of_line = line.split("\t")
+            module, name, number_of_line = line.removeprefix("!").split("\t")
+            if line.startswith("!"):
+                docs.add((module, name, int(number_of_line)))
+                continue
             if name:
                 ran.add((module, name, int(number_of_line)))
             else:
                 lines.add((module, int(number_of_line)))
-    return Measured(outcomes, first, ran, lines, notes, names)
+    return Measured(outcomes, first, ran, lines, docs, notes, names)
 
 
 def read_outcome(line: dict) -> Outcome:

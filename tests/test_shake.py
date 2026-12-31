@@ -680,16 +680,19 @@ def test_functions_that_a_module_touches_while_it_loads_stay_functions():
         def two(): return 2
         def three(): return 3
         def four(): return 4
+        def seven(): return 7
+        @staticmethod(seven).__func__ and (lambda function: function)
+        def eight(): return 8
         class A:
             def five(self): return 5
             six = staticmethod(five)
         one.note = "a"
-        USED = staticmethod(two), three.__name__, [four]
+        USED = staticmethod(two), three.__name__, [four], eight
         def run(x): return one.note, USED, A
-    """, {12})
+    """, {15})
     code = text(result)
     assert "four, = __stand_ins__(1)" in code
-    for name in ("one", "two", "three", "five"):
+    for name in ("one", "two", "three", "five", "seven"):
         assert f"def {name}(" in code
 
 

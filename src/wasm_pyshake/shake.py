@@ -28,6 +28,7 @@ from wasm_pyshake.simplify import (
     parse_statements,
     place,
     simplify,
+    docstring,
 )
 
 # The start of importlib, which the interpreter holds itself.
@@ -45,6 +46,8 @@ REFLECTION = {"vars", "dir", "globals", "locals"}
 FIELD_READERS = {"fields", "asdict", "astuple", "replace", "is_dataclass"}
 # What a call to a function that was left out does. main.c defines it.
 LEFT_OUT = "__left_out__"
+# What is in the place of a docstring that was left out.
+LEFT_OUT_DOCSTRING = "\0"
 # Makes objects that stand for such functions, which take less room.
 STAND_INS = "__stand_ins__"
 # A function: its module, its name without the class, and its first line. The
@@ -90,6 +93,7 @@ def shake(
     ran: Set[Function] | None = None,
     lines: Set[Line] = frozenset(),
     named: bool = False,
+    docs: Set[Function] = frozenset(),
 ) -> Shaken:
     """Keep what ``roots`` need: pairs of a module and a name, or an empty name for
     the module alone.
@@ -105,10 +109,11 @@ def shake(
         ran: if given, all other functions lose their bodies
         lines: the lines that ran. Branches without any lose their bodies too
         named: whether what is left of them has their name
+        docs: functions whose docstring the program reads
     """
     options = Options()
     while True:
-        shaker = Shaker(sources, packages, c_modules, options, ran, lines, named)
+        shaker = Shaker(sources, packages, c_modules, options, ran, lines, named, docs)
         shaker.names = names
         for name in names:
             shaker.use_attribute(name)
@@ -133,7 +138,7 @@ def shake(
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
-    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named):
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs):
         super().__init__()
         self.sources = sources
         self.packages = packages
@@ -142,6 +147,7 @@ class Modules(dict[str, Module]):
         self.ran = ran
         self.lines = lines
         self.named = named
+        self.docs = docs
 
     def __contains__(self, name: object) -> bool:
         return name in self.sources
@@ -152,6 +158,8 @@ class Modules(dict[str, Module]):
     def __missing__(self, name: str) -> Module:
         tree = simplify(self.sources[name], self.options)
         resolve_c_modules(tree, self.c_modules, self.sources)
+        if not (self.ran is None and self.options.docstrings):
+            settle_docstrings(tree, name, self.docs)
         if self.ran is not None and name != IMPORTLIB:
             ast.fix_missing_locations(tree)
             empty_unused(tree, name, self.ran, self.lines, self.named)
@@ -162,6 +170,19 @@ class Modules(dict[str, Module]):
         return module
 
 
+def first_line(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """The line that Python gives to a function."""
+    return min([node.lineno, *(item.lineno for item in node.decorator_list)])
+
+
+def settle_docstrings(tree: ast.Module, module: str, docs: Set[Function]) -> None:
+    """Replace each docstring that nobody reads by a mark. main.c stops if one is read."""
+    for node in ast.walk(tree):
+        if isinstance(node, FUNCTIONS) and (module, node.name, first_line(node)) not in docs:
+            for item in docstring(node):
+                item.value = ast.copy_location(ast.Constant(LEFT_OUT_DOCSTRING), item.value)
+
+
 def empty_unused(
     tree: ast.Module, module: str, ran: Set[Function], lines: Set[Line], named: bool
 ) -> None:
@@ -169,14 +190,14 @@ def empty_unused(
     functions = [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
     touched = names_touched(tree)
     for node in functions:
-        line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        line = first_line(node)
         # Making a generator or a coroutine does not count as running it.
         starts_later = isinstance(node, ast.AsyncFunctionDef) or any(
             isinstance(item, (ast.Yield, ast.YieldFrom)) for item in own_nodes(node.body)
         )
         stays = starts_later or getattr(node, "stays", False)
         if (module, node.name, line) not in ran and not stays:
-            node.body = [left_out(node, module, node.name, line, named)]
+            node.body = [*docstring(node), left_out(node, module, node.name, line, named)]
             if not node.decorator_list and node.name not in touched:
                 node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
@@ -193,6 +214,9 @@ def names_touched(tree: ast.Module) -> set[str]:
     while stack:
         node = stack.pop()
         if isinstance(node, SCOPES):
+            # Only these run when a function is made.
+            stack += getattr(node, "decorator_list", [])
+            stack += [value for value in [*node.args.defaults, *node.args.kw_defaults] if value]
             continue
         found = [node.value] if isinstance(node, ast.Attribute) else node.args if isinstance(node, ast.Call) else []
         names |= {item.id for item in found if isinstance(item, ast.Name)}
@@ -441,8 +465,8 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 
 
 class Shaker:
-    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named):
-        self.modules = Modules(sources, packages, c_modules, options, ran, lines, named)
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs):
+        self.modules = Modules(sources, packages, c_modules, options, ran, lines, named, docs)
         self.c_members = c_members(frozenset(c_modules))
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()

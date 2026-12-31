@@ -53,6 +53,7 @@ class SmallBuild:
         self.outcomes: list[Outcome] = []
         self.functions: set[Function] = set()
         self.lines: set[Line] = set()
+        self.docs: set[Function] = set()
         # Names that the program puts together, and names that nothing has.
         self.names: set[str] = set()
         self.absent: set[str] = set()
@@ -100,7 +101,7 @@ class SmallBuild:
         whole = self.whole
         modules = sorted(self.names & whole.sources.keys())
         roots = [whole.entry, *((name, "") for name in modules)]
-        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, self.lines, named)
+        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, self.lines, named, self.docs)
         first = functions is None
         shaken = self.shaken
         data = pack(whole.entry, shaken.modules, shaken.packages, shaken.removed, self.absent, lines=first)
@@ -125,6 +126,9 @@ class SmallBuild:
                 module, name, line = what.split("\t")
                 self.functions.add((module, name, int(line)))
                 self.lines.add((module, int(line)))
+            elif kind == "docstring":
+                module, name, line = what.split("\t")
+                self.docs.add((module, name, int(line)))
             elif kind == "name":
                 self._learn_names([what])
 
@@ -175,9 +179,10 @@ class SmallBuild:
                 raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
             self.functions |= found.functions
             self.lines |= found.lines
-            before = len(self.names)
+            before = len(self.names) + len(self.docs)
             self._learn_names(found.names)
-            if len(self.names) == before:
+            self.docs |= found.docs
+            if len(self.names) + len(self.docs) == before:
                 return
             # The program went on without them, so what it did then does not count for much.
             self._shake(None)

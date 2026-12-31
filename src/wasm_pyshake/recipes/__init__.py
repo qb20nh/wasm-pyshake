@@ -22,17 +22,19 @@ class Recipe:
         modules: the name of the C function that starts each module, by module
         python: the folder with the package's Python code
         compile: makes the archives to link, given the folders of CPython's headers
+        link: more options for the linker
     """
 
     name: str
     modules: dict[str, str]
     python: Callable[[Toolchain], Path]
     compile: Callable[[Toolchain, list[Path]], list[Path]] = field(compare=False)
+    link: tuple[str, ...] = ()
 
 
 # Calls in which C code gives the name of a Python object, or of a module.
 C_LOOKUP = re.compile(
-    r"_Py_ID\((\w+)\)|\b\w*(?:AttrString|CallMethod\w*|call_typing_\w+|ImportModule\w*)\(([^;]*?)\)"
+    r"_Py_ID\((\w+)\)|\b\w*(?:AttrString|CallMethod\w*|call_typing_\w+|ImportModule\w*|cache_import\w*|IMPORT_GLOBAL|INTERN_STRING|InternFromString)\(([^;]*?)\)"
 )
 
 
@@ -46,7 +48,7 @@ def names_in_c(text: str) -> set[str]:
 
 def names_in_folder(folder: Path) -> set[str]:
     names = set()
-    for path in folder.rglob("*.c"):
+    for path in (path for kind in ("*.c", "*.cpp") for path in folder.rglob(kind)):
         if "test" not in path.name:
             names |= names_in_c(path.read_text("utf-8", "surrogateescape"))
     return names

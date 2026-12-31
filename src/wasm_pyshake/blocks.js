@@ -112,7 +112,7 @@ export class Reader {
           if (code === 0x42) this.numbers.add(Number((value >> 32n) & 0xffffffffn));
         } else this.skip();
         break;
-      case 0xd1: // ref.is_null
+      case 0x19: case 0xd1: // catch_all, ref.is_null
         break;
       case 0x43:
         this.position += 4;

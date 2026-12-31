@@ -45,12 +45,13 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         archives += recipe.compile(toolchain, include)
     archives += cpython.libraries(interpreter)
     table = module_table(modules)
+    extra = sorted({flag for recipe in recipes for flag in recipe.link})
     code = [RUNTIME / "main.c", RUNTIME / "system.c"]
     flags = [
         "-O3", *COMMON, "-lm", "--profiling-funcs",
         "-sMODULARIZE", "-sEXPORT_ES6", "-sENVIRONMENT=web,worker,node", "-sFILESYSTEM=0",
         "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=2GB",
-        "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8",
+        "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8", *extra,
     ]  # fmt: skip
 
     # With the stack first, all data is above 5 MB, where few ordinary numbers are.
