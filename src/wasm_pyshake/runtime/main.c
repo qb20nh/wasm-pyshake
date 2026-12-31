@@ -119,8 +119,17 @@ static PyMethodDef left_out_method = {
 /* These stand for whole functions that no measurement ran. They are descriptors
  * like functions, so that classes treat them alike, and each is an object of its
  * own. Calling one, or asking it for anything that a function has, stops. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *name; /* bytes, or NULL */
+} stand_in;
+
+__attribute__((noreturn)) static void stop_at(PyObject *self) {
+    PyObject *name = ((stand_in *)self)->name;
+    pyshake_stop("function ", name ? ((PyBytesObject *)name)->ob_sval : "");
+}
 static PyObject *stand_in_call(PyObject *self, PyObject *arguments, PyObject *keywords) {
-    pyshake_stop("function ", "");
+    stop_at(self);
 }
 static PyObject *stand_in_get(PyObject *self, PyObject *object, PyObject *type) {
     return Py_NewRef(self);
@@ -132,26 +141,33 @@ static PyObject *stand_in_attribute(PyObject *self, PyObject *name) {
     PyObject *value = PyObject_GenericGetAttr(self, name);
     /* Every member of an abstract class is asked for this one. */
     if (!value && !PyUnicode_EqualToUTF8(name, "__isabstractmethod__")) {
-        pyshake_stop("function ", "");
+        stop_at(self);
     }
     return value;
+}
+static int stand_in_set(PyObject *self, PyObject *name, PyObject *value) {
+    stop_at(self);
 }
 static PyTypeObject stand_in_type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "function",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(stand_in),
     .tp_flags = Py_TPFLAGS_DEFAULT,
     .tp_call = stand_in_call,
     .tp_descr_get = stand_in_get,
     .tp_getattro = stand_in_attribute,
+    .tp_setattro = stand_in_set,
 };
 
-/* A tuple with this many of them. */
-static PyObject *make_stand_ins(PyObject *self, PyObject *count) {
-    Py_ssize_t size = PyLong_AsSsize_t(count);
+/* A tuple with this many of them, or with one for each name in a tuple. */
+static PyObject *make_stand_ins(PyObject *self, PyObject *names) {
+    int named = PyTuple_Check(names);
+    Py_ssize_t size = named ? PyTuple_GET_SIZE(names) : PyLong_AsSsize_t(names);
     PyObject *result = PyTuple_New(size);
     for (Py_ssize_t i = 0; i < size; i++) {
-        PyTuple_SET_ITEM(result, i, PyObject_New(PyObject, &stand_in_type));
+        stand_in *item = PyObject_New(stand_in, &stand_in_type);
+        item->name = named ? Py_NewRef(PyTuple_GET_ITEM(names, i)) : NULL;
+        PyTuple_SET_ITEM(result, i, (PyObject *)item);
     }
     return result;
 }

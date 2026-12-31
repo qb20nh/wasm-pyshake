@@ -55,7 +55,7 @@ class Settings:
     rounds: int = 5
     limit: int = 10_000
     mode: str = "safe"
-    insurance: int = 150
+    insurance: int = 10
     same: Compare | None = None
     folders: list[Path] = field(default_factory=list)
 

@@ -47,7 +47,7 @@ def insure(
     owners: list[int],
     early: bytes,
     marks: bytes,
-    limit: int = 150,
+    limit: int = 10,
     always: Set[int] = frozenset(),
 ) -> bytes:
     """Mark more blocks, which other inputs are likely to need.

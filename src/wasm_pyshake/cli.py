@@ -37,7 +37,7 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--samples", type=int, default=300, help="how many random inputs to check in each round")
     build.add_argument("--rounds", type=int, default=5, help="how often to build again for inputs that needed more code")
     build.add_argument("--exhaustive-limit", type=int, default=10_000, help="use every possible input if there are at most this many")
-    build.add_argument("--insurance", type=int, default=150, help="keep functions whole that have at most this many unused blocks")
+    build.add_argument("--insurance", type=int, default=10, help="keep functions whole that have at most this many unused blocks")
     build.add_argument("--corpus", type=Path, help="a folder with inputs to always use (default: corpus next to the program)")
     build.add_argument("--compare", metavar="MODULE:FUNCTION", help="takes two results, and tells if they are equal enough")
     default = os.environ.get("WASM_PYSHAKE_WORK", Path.home() / ".cache" / "wasm-pyshake")

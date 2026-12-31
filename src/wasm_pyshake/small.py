@@ -158,7 +158,7 @@ class SmallBuild:
             self.first = self.first or first
         return dict(zip(numbers, found.outcomes, strict=True))
 
-    def write(self, insurance: int = 150, mode: str = "safe") -> None:
+    def write(self, insurance: int = 10, mode: str = "safe") -> None:
         """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode."""
         early = bytes(call < len(self.inputs) / 2 for call in self.first)
         marks = bytes(call != NEVER for call in self.first)

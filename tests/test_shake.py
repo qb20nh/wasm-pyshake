@@ -588,3 +588,16 @@ def test_a_function_that_is_defined_twice_keeps_its_place():
         def run(x): return value
     """, {7})
     assert "def value():" in text(result)
+
+
+def test_stand_ins_can_have_names():
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    source = """
+        def helper(): return 1
+        def run(x): return helper
+    """
+    sources, packages = stdlib()
+    result = shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(),
+                   ran={("app", "run", 3)}, named=True)  # fmt: skip
+    assert "helper, = __stand_ins__((b'app\\thelper\\t2',))" in text(result)

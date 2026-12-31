@@ -89,6 +89,12 @@ def run(way, x):
             return [shape.area, shape.name(), str(shape), shape.side][x and 1]
         case "function name":
             return handler_a.__name__
+        case "set attribute":
+            try:
+                handler_a.note = "kept"
+            except AttributeError:
+                return "lost"
+            return handler_a.note
         case "same":
             return str(Shape.name is Shape.side)
         case "is function":
@@ -150,6 +156,9 @@ def test_measured_inputs_need_only_the_small_build(built):
     ("branch", 5000, "big"), ("c", 2, "0.2846828704729196"), ("getattr", 2, "bb"), ("swallowed", 2, "bb"),
     ("hasattr", 0, "True"), ("import", 0, "5"), ("collect", 0, "True"), ("upper", 1, "STRASSEx"),
     ("plain", 10**30, str(10**30 + 1)), ("module", 0, "found"),
+    ("methods", 1, "shape"), ("function name", 0, "handler_a"), ("same", 0, "False"),
+    ("set attribute", 0, "kept"),
+    ("is function", 0, "True"), ("enum", 1, "RED,BLUE"), ("enum", 0, "red"),
 ])  # fmt: skip
 def test_missing_code_reruns_with_the_full_build(built, way, x, result):
     (found,) = outcome(built, call(way, x))

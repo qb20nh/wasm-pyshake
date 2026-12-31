@@ -174,7 +174,8 @@ def empty_unused(
         stays = starts_later or getattr(node, "stays", False)
         if (module, node.name, line) not in ran and not stays:
             node.body = [left_out(node, module, node.name, named)]
-            node.gone = not node.decorator_list and not named
+            if not node.decorator_list:
+                node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
             empty_branches(node, module, lines, named)
 
@@ -814,7 +815,9 @@ def with_stand_ins(body: list[ast.stmt]) -> list[ast.stmt]:
     if not gone:
         return body
     targets = ", ".join(item.name for item in gone)
-    line = parse_statements(f"{targets}, = {STAND_INS}({len(gone)})")
+    named = isinstance(gone[0].gone, bytes)
+    argument = tuple(item.gone for item in gone) if named else len(gone)
+    line = parse_statements(f"{targets}, = {STAND_INS}({argument})")
     ids = {id(item) for item in gone}
     result = [item for item in body if id(item) not in ids]
     # They must be there before anything uses them.
