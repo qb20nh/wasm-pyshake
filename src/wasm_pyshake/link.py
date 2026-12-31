@@ -37,7 +37,7 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
     need any of them. ``whole.map`` tells where the data is, and ``plain.json`` has
     the numbers in the code that are certainly not addresses.
     """
-    include = cpython.includes(interpreter)
+    include = cpython.includes(toolchain, interpreter)
     modules = cpython.modules(interpreter)
     archives: list[Path] = []
     for recipe in recipes:

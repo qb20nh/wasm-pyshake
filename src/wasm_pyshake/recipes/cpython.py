@@ -36,6 +36,17 @@ static int _Py_emscripten_signal_clock = 1;
 # While ``import *`` looks for a name, ``pyshake_star`` is 1. main.c makes it 2 if
 # the name was left out.
 MISSING = "extern int pyshake_star;\nstruct _object; void pyshake_missing(struct _object *name);\n"
+MISSING += "void pyshake_missing_key(struct _object *dict, struct _object *key);\n"
+# The dictionary of a module starts with its name.
+MISSING_KEY = """
+void pyshake_missing_key(PyObject *dict, PyObject *key)
+{
+    PyDictKeysObject *keys = ((PyDictObject *)dict)->ma_keys;
+    if (DK_IS_UNICODE(keys) && keys->dk_nentries && DK_UNICODE_ENTRIES(keys)[0].me_key == &_Py_ID(__name__)) {
+        pyshake_missing(key);
+    }
+}
+"""
 # Loops of references go away when the runtime resets its memory after a call.
 # This looks for them only if a single call needs very much of it.
 COLLECT_LATE = """
@@ -141,7 +152,38 @@ def edits(folder: Path) -> dict[str, str]:
         "    if (exc == PyExc_NameError) pyshake_missing(obj);\n"
         "    obj_str = PyUnicode_AsUTF8(obj);\n    if (!obj_str)\n        return;\n\n    _PyErr_Format(tstate, exc, format_str, obj_str);\n",
     )
+    # Code can also look for a name in the dictionary of a module, such as globals().
+    dictionaries = replace_once(
+        MISSING + read("Objects/dictobject.c"),
+        "static PyObject *\ndict_subscript(PyObject *self, PyObject *key)\n{\n",
+        MISSING_KEY + "static PyObject *\ndict_subscript(PyObject *self, PyObject *key)\n{\n",
+    )
+    dictionaries = replace_once(
+        dictionaries,
+        "            else if (PyErr_Occurred())\n                return NULL;\n        }\n        _PyErr_SetKeyError(key);\n        return NULL;\n    }\n    return value;\n",
+        "            else if (PyErr_Occurred())\n                return NULL;\n        }\n        pyshake_missing_key(self, key);\n"
+        "        _PyErr_SetKeyError(key);\n        return NULL;\n    }\n    return value;\n",
+    )
+    dictionaries = replace_once(
+        dictionaries,
+        "        val = Py_NewRef(default_value);\n    }\n    return val;\n",
+        "        pyshake_missing_key((PyObject *)self, key);\n        val = Py_NewRef(default_value);\n    }\n    return val;\n",
+    )
+    dictionaries = replace_once(
+        dictionaries,
+        "        dict_unhashable_type(key);\n        return -1;\n    }\n\n    return _PyDict_Contains_KnownHash(op, key, hash);\n",
+        "        dict_unhashable_type(key);\n        return -1;\n    }\n\n"
+        "    int found = _PyDict_Contains_KnownHash(op, key, hash);\n"
+        "    if (found == 0) pyshake_missing_key(op, key);\n    return found;\n",
+    )
+    interpreter = replace_once(
+        read("Python/generated_cases.c.h"),
+        "                    _PyErr_SetKeyError(sub);\n",
+        "                    pyshake_missing_key(dict, sub);\n                    _PyErr_SetKeyError(sub);\n",
+    )
     return {
+        "Objects/dictobject.c": dictionaries,
+        "Python/generated_cases.c.h": interpreter,
         "Objects/moduleobject.c": modules,
         "Python/ceval.c": evaluation,
         "Python/intrinsics.c": stars,
@@ -215,8 +257,22 @@ def build(toolchain: Toolchain) -> Path:
     return toolchain.cached("cpython", key, make)
 
 
-def includes(folder: Path) -> list[Path]:
-    return [folder / "source" / "Include", folder / "target"]
+def includes(toolchain: Toolchain, folder: Path) -> list[Path]:
+    """The headers, in a folder that stays the same as long as they do.
+
+    What was compiled with them is then still good after a change in the interpreter.
+    """
+    original, config = folder / "source" / "Include", folder / "target" / "pyconfig.h"
+    files = sorted(original.rglob("*.h"))
+
+    def copy(target: Path) -> None:
+        shutil.copytree(original, target, dirs_exist_ok=True)
+        shutil.copyfile(config, target / "pyconfig.h")
+
+    key = [config.read_bytes()]
+    for file in files:
+        key += [str(file.relative_to(original)), file.read_bytes()]
+    return [toolchain.cached("cpython-headers", key, copy)]
 
 
 def libraries(folder: Path) -> list[Path]:

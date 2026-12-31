@@ -284,19 +284,34 @@ def test_functions_that_are_only_looked_at_are_found_at_once(toolchain, built, t
     assert not [what for what in learned if "handler" in what]
 
 
+STAR = """
+import tools
+from tools import *
+WAYS = {
+    "getattr": lambda name: getattr(tools, name)(),
+    "eval": lambda name: eval(name, globals())(),
+    "item": lambda name: tools.SPACE[name](),
+    "get": lambda name: tools.SPACE.get(name, str)(),
+    "in": lambda name: str(name in tools.SPACE),
+    "many": lambda name: [tools.SPACE[n] for n in ["apple"] * 50 + [name]][-1](),
+}
+def run(way, name): return apple() + WAYS[way](name)
+"""
+
+
 def test_import_star_goes_on_without_names_that_nothing_uses(toolchain, tmp_path_factory):
     folder = tmp_path_factory.mktemp("star")
-    (folder / "tools.py").write_text(
-        "def a(): return 'a'\ndef b(): return 'b'\ndef c(): return 'c'\n__all__ = sorted({'a', 'b', 'c'})\n"
-    )
-    (folder / "star_app.py").write_text(
-        "import tools\nfrom tools import *\ndef run(x): return a() if x < 2 else eval('c' + '()', globals()) if x < 3 else getattr(tools, 'b' + '')()\n"
-    )
+    (folder / "tools.py").write_text("def apple(): return 'a'\ndef berry(): return 'b'\n__all__ = 'apple berry'.split()\nSPACE = vars()\n")
+    (folder / "star_app.py").write_text(STAR)
     whole = build_whole(toolchain, Entry("star_app", "run", None, {}), [folder], [], folder / "out")
     small = SmallBuild(toolchain, whole)
-    small.add([{"x": 1}])
-    assert [item.result for item in small.measure()] == ["a"]
-    assert not small.names & {"a", "b", "c"}
+    ways = ["getattr", "eval", "item", "get", "in", "many"]
+    small.add([{"way": way, "name": "apple"} for way in ways])
+    assert [item.result for item in small.measure()] == ["aa", "aa", "aa", "aa", "aTrue", "aa"]
+    # Nothing used the other name that is there, so it is gone. Whatever asks for it is told so.
+    assert "berry" in small.shaken.removed
     small.write(insurance=0)
-    found = small.run([{"x": 1}, {"x": 2}, {"x": 3}], full=True)
-    assert [(item.result, bool(item.missing)) for item in found] == [("a", False), ("c", True), ("b", True)]
+    found = small.run([{"way": way, "name": "berry"} for way in ways], full=True)
+    assert [(item.result, bool(item.missing)) for item in found] == [
+        ("aTrue" if way == "in" else "ab", True) for way in ways
+    ]
