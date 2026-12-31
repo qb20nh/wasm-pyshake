@@ -94,7 +94,12 @@ void pyshake_missing(PyObject *name) {
     for (int i = 0; i < 7 && found; i++, place += step) {
         found = filter[8 + place % bits / 8] >> (place % bits % 8) & 1;
     }
-    if (found && !importing()) {
+    if (found && ran) {
+        /* Collect all of them, instead of stopping at the first. */
+        if (!importing()) {
+            PyDict_SetItem(ran, name, Py_None);
+        }
+    } else if (found && !importing()) {
         pyshake_stop("name ", (const char *)text);
     }
     Py_DECREF(bytes);
@@ -131,12 +136,17 @@ static int note_call(PyObject *unused, PyFrameObject *frame, int event, PyObject
 /* Call this before start_python() to have functions_ran(). */
 EMSCRIPTEN_KEEPALIVE void record_functions(void) { ran = Py_True; }
 
-/* A line with module, name and first line of every function that ran. */
+/* A line with module, name and first line of every function that ran, and a line
+ * with a question mark and a name for every name that was missing. */
 EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
     PyEval_SetProfile(NULL, NULL);
     PyObject *lines = PyBytes_FromString(""), *key, *value;
     Py_ssize_t position = 0;
     while (PyDict_Next(ran, &position, &key, &value)) {
+        if (value == Py_None) {
+            PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat("?%s\n", PyUnicode_AsUTF8(key)));
+            continue;
+        }
         PyCodeObject *code = (PyCodeObject *)value;
         PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat(
             "%s\t%s\t%d\n", PyUnicode_AsUTF8(code->co_filename), PyUnicode_AsUTF8(code->co_name),

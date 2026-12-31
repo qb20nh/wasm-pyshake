@@ -11,6 +11,7 @@ that the running program can notice when it asks for one.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 import sys
 from collections import defaultdict
@@ -402,10 +403,22 @@ class Shaker:
         self.use_module(module.name)
         for item in module.scope.get(name, []):
             self._keep(item, module)
-        if name not in module.scope:
+        if name not in module.scope and not hasattr(builtins, name):
             for star in module.stars:
                 if star in self.modules:
                     self.use_name(self.modules[star], name)
+            if not any(name in self.modules[star].scope for star in module.stars if star in self.modules):
+                self._use_makers(module)
+
+    def _use_makers(self, module: Module) -> None:
+        """Keep what a module does while it loads, as that may make a name.
+
+        Such as ``globals().update(...)`` in a function that it calls.
+        """
+        for items in module.scope.values():
+            for item in items:
+                if isinstance(item, ast.Assign) and may_have_effects(item.value):
+                    self._keep(item, module)
 
     def use_attribute(self, name: str) -> None:
         if name in self.attributes:
@@ -664,7 +677,8 @@ class Shaker:
             if not any(id(item) in self.live for item in items)
         }
         for node in ast.walk(module.tree):
-            if isinstance(node, ast.ClassDef):
+            # Nothing can ask a class that is gone for its members.
+            if isinstance(node, ast.ClassDef) and id(node) in self.live:
                 names |= {
                     item.name
                     for item in node.body

@@ -438,3 +438,28 @@ def test_names_that_the_program_put_together_stay_everywhere():
     after = shake(roots, sources | extra, packages, host_c_modules(), names={"size"})
     assert "size" in before.removed and "size" not in after.removed
     assert text(after, "helper").count("def size") == 2 and "lost" in after.removed
+
+
+def test_members_of_a_class_that_is_gone_are_not_missed():
+    result = shaken("""
+        class Gone:
+            def member_of_gone(self): pass
+        class Here:
+            def member_of_here(self): pass
+        def run(x): return Here()
+    """)
+    assert "Gone" in result.removed and "member_of_here" in result.removed
+    assert "member_of_gone" not in result.removed
+
+
+def test_names_made_through_globals_stay():
+    assert_same("""
+        from codes import *
+        def run(x): return FIRST, SECOND.lower()
+    """, 1, codes="""
+        def make(*names):
+            globals().update({name: name for name in names})
+            return names
+        CODES = make("FIRST", "SECOND")
+        def unused(): return 1
+    """)

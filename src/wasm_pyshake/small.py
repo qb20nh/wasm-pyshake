@@ -76,22 +76,24 @@ class SmallBuild:
         name = "candidate.bin" if functions is None else "app.bin"
         (self.folder / name).write_bytes(data)
 
-    def _learn(self, outcomes: list[Outcome]) -> bool:
-        """Note the names that a build should have had. Returns whether there were any."""
-        missing = {outcome.missing for outcome in outcomes if outcome.missing}
-        for text in missing:
+    def _learn_names(self, names: Iterable[str]) -> None:
+        """Note names that the program asks for by itself."""
+        for name in names:
+            parts = {name, *name.split(".")}
+            if parts & self.shaken.removed:
+                self.names |= parts
+            else:  # Nothing has it. The filter only seemed to know it.
+                self.absent.add(name)
+
+    def _learn(self, outcomes: list[Outcome]) -> None:
+        """Note what calls to a build with names for all that is missing needed."""
+        for text in {outcome.missing for outcome in outcomes if outcome.missing}:
             kind, _, what = text.partition(" ")
             if kind == "function":
-                if what:
-                    module, name, line = what.split("\t")
-                    self.functions.add((module, name, int(line)))
+                module, name, line = what.split("\t")
+                self.functions.add((module, name, int(line)))
             elif kind == "name":
-                parts = {what, *what.split(".")}
-                if parts & self.shaken.removed:
-                    self.names |= parts
-                else:
-                    self.absent.add(what)
-        return bool(missing)
+                self._learn_names([what])
 
     def measure(self) -> list[Outcome]:
         """Run the inputs that were added, and note what they need.
@@ -104,8 +106,9 @@ class SmallBuild:
         for _ in range(20):
             found = run(self.folder, ("whole.wasm", "candidate.bin"), self.new, functions=True)
             self.functions |= found.functions
-            if not self._learn(found.outcomes):
+            if not found.names:
                 break
+            self._learn_names(found.names)
             self._shake(None)
         for _ in range(20):
             self._shake(self.functions)

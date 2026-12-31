@@ -74,6 +74,7 @@ class Measured:
     outcomes: list[Outcome]
     first: list[int]  # for each block, the first call that ran it
     functions: set[tuple[str, str, int]]
+    names: set[str]  # that the program asked for, but that were left out
 
 
 def run(
@@ -124,7 +125,8 @@ def run(
         parts = list(pool.map(part, range(jobs)))
     outcomes = [Outcome()] * len(inputs)
     first: list[int] = []
-    names = set()
+    ran: set[tuple[str, str, int]] = set()
+    names: set[str] = set()
     for number, (own, marks, text) in enumerate(parts):
         outcomes[number::jobs] = own
         # Turn the numbers of calls in this part into numbers in ``inputs``.
@@ -136,9 +138,12 @@ def run(
         else:  # A part has no marks if all its calls needed other code.
             first = first or mine
         for line in text.splitlines():
+            if line.startswith("?"):
+                names.add(line[1:])
+                continue
             module, name, number_of_line = line.split("\t")
-            names.add((module, name, int(number_of_line)))
-    return Measured(outcomes, first, names)
+            ran.add((module, name, int(number_of_line)))
+    return Measured(outcomes, first, ran, names)
 
 
 def read_outcome(line: dict) -> Outcome:
