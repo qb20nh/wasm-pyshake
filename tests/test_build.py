@@ -25,7 +25,7 @@ class FakeSmall:
         self.pending = []
         return found
 
-    def write(self, insurance, mode, exact):
+    def write(self, insurance, mode):
         self.rounds += 1
 
     def run(self, inputs, full):

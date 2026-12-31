@@ -229,10 +229,10 @@ def exact(toolchain, tmp_path_factory):
     (folder / "shapes" / "__init__.py").write_text("def unused(): return 'found'\n")
     (folder / "shapes" / "circle.py").write_text("NAME = 'round'\n")
     whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [folder], [], folder / "out")
-    small = SmallBuild(toolchain, whole)
+    small = SmallBuild(toolchain, whole, exact=True)
     small.add([call("plain", 1), call("c", 3), call("enum", 1), call("loops", 2)])
     small.measure()
-    small.write(exact=True)
+    small.write()
     return small
 
 

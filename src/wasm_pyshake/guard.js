@@ -1,12 +1,15 @@
 // Makes a file that has only the data that a program read, and that notices when
 // the program reads anything else.
 //
-//   node guard.js <in> <out> <used> <break>
+//   node guard.js reserve <in> <out> <break>
+//   node guard.js guard <in> <out> <used>
 //
-// ``used`` has a note for each byte of data, as node.js writes them. ``break`` is the
-// address of the variable with the first address that the program has not used. That
-// is moved up, to make room for a shadow: a byte for each byte of data, which is not
-// zero if that one is missing.
+// First, ``reserve`` makes room for a shadow: a byte for each byte of data, which is
+// not zero if that one is missing. ``break`` is the address of the variable with the
+// first address that the program has not used, which this moves up. All measurements
+// must be done after that: other addresses can make a program take other paths.
+//
+// ``used`` has a note for each byte of data, as node.js writes them.
 //
 // In the new file, a byte that was read has its value xor KEY, and any other one is
 // zero, so it takes no room. exact.js runs before the program: it finds the missing
@@ -27,19 +30,22 @@ const resultOf = (code) => (code === 0x29 || code >= 0x30 ? I64 : { 0x2a: F32, 0
 // The instruction that reads as many bytes from the shadow, and whether as an i64.
 const SHADOW_LOAD = { 1: [0x2d, 0], 2: [0x2f, 0], 4: [0x28, 0], 8: [0x29, 1] };
 
+function eachPiece(body, visit) {
+  const reader = new Reader(body);
+  for (let count = reader.unsigned(); count--; ) {
+    if (reader.unsigned() !== 0 || body[reader.position++] !== 0x41) throw new Error("Expected data with a fixed address");
+    const address = Number(reader.signed());
+    reader.position++;
+    const size = reader.unsigned();
+    visit(address, body.subarray(reader.position, (reader.position += size)));
+  }
+}
+
 /** The data of a file as one piece of memory, from address zero. */
 export function readData(wasm) {
   const pieces = [];
   mapSections(wasm, (id, body) => {
-    if (id !== 11) return;
-    const reader = new Reader(body);
-    for (let count = reader.unsigned(); count--; ) {
-      if (reader.unsigned() !== 0 || body[reader.position++] !== 0x41) throw new Error("Expected data with a fixed address");
-      const address = Number(reader.signed());
-      reader.position++;
-      const size = reader.unsigned();
-      pieces.push([address, body.subarray(reader.position, (reader.position += size))]);
-    }
+    if (id === 11) eachPiece(body, (address, data) => pieces.push([address, data]));
   });
   const memory = new Uint8Array(Math.max(...pieces.map(([address, data]) => address + data.length)));
   for (const [address, data] of pieces) memory.set(data, address);
@@ -63,19 +69,55 @@ const ranges = (length, inside) => {
 // The longest that one instruction reads. The shadow has room for that at both ends.
 const EDGE = 8;
 
-export function guard(wasm, used, breakAt) {
-  const memory = new Uint8Array(Math.max(used.length, readData(wasm).length));
-  memory.set(readData(wasm));
-  if (memory.length > used.length) throw new Error("There are not enough notes for this data");
+const ROOM = "pyshake.room";
+const PAGE = 65536;
+
+const custom = (name, value) => {
+  const body = Buffer.concat([leb(name.length), Buffer.from(name), Buffer.from(JSON.stringify(value))]);
+  return Buffer.concat([Buffer.of(0), leb(body.length), body]);
+};
+const isRoom = (id, body) => id === 0 && body.subarray(1, 1 + body[0]).toString() === ROOM;
+
+/** Move what the program uses while it runs up, to make room for a shadow of its data. */
+export function reserve(wasm, breakAt) {
+  const memory = readData(wasm);
   const start = Math.max(0, memory.findIndex((value) => value) - EDGE) & ~7;
-  const size = ((memory.length - start + 15) & ~7) + EDGE;
-  const words = new DataView(memory.buffer);
-  const first = words.getUint32(breakAt, true);
+  const size = ((memory.length - start + 7) & ~7) + EDGE;
+  const first = new DataView(memory.buffer).getUint32(breakAt, true);
+  if (first % 8 || first < memory.length) throw new Error("The program does not start where it should");
+  // Whole pages, so that all addresses change as little as possible.
+  const pages = Math.ceil((size + EDGE) / PAGE);
+  const word = Buffer.alloc(4);
+  word.writeUInt32LE(first + pages * PAGE);
+  let changed = 0;
+  const result = mapSections(wasm, (id, body) => {
+    if (id === 5) {
+      const reader = new Reader(body);
+      const [count, flags, least] = [reader.unsigned(), body[reader.position++], reader.unsigned()];
+      if (count !== 1) throw new Error("Expected one memory");
+      return Buffer.concat([Buffer.of(1, flags), leb(least + pages), body.subarray(reader.position)]);
+    }
+    if (id !== 11) return body;
+    const copy = Buffer.from(body);
+    eachPiece(copy, (address, data) => {
+      if (address <= breakAt && breakAt + 4 <= address + data.length) changed += word.copy(data, breakAt - address);
+    });
+    return copy;
+  });
+  if (changed !== 4) throw new Error("The program does not say where its memory starts");
+  return Buffer.concat([result, custom(ROOM, { start, size, first })]);
+}
+
+export function guard(wasm, used) {
+  let room;
+  mapSections(wasm, (id, body) => {
+    if (isRoom(id, body)) room = JSON.parse(body.subarray(1 + body[0]));
+  });
+  const { start, size, first } = room;
+  const memory = readData(wasm);
+  if (memory.length > used.length) throw new Error("There are not enough notes for this data");
   // The shadow of the byte at an address is this much after it.
   const shift = first - start;
-  words.setUint32(breakAt, first + size + EDGE, true);
-  if (first % 8 || first < memory.length) throw new Error("The program does not start where it should");
-  if (used[breakAt] !== READ) throw new Error("The program did not look where its memory starts");
 
   // A byte whose value is KEY would look as if it was missing. Take the rarest value.
   const seen = new Array(256).fill(0);
@@ -84,7 +126,9 @@ export function guard(wasm, used, breakAt) {
   const data = memory.map((value, i) => (used[i] === READ ? value ^ key : 0));
   // These are not in the data, but they are not missing either.
   const alsoKey = ranges(memory.length, (i) => used[i] === READ && memory[i] === key);
-  const zero = ranges(memory.length, (i) => used[i] === WRITTEN_AT_START || (used[i] === WRITTEN && !memory[i]));
+  // There are notes about the stack too, which is before the data.
+  const written = (i) => used[i] === WRITTEN_AT_START || (used[i] === WRITTEN && !memory[i]);
+  const zero = ranges(memory.length, (i) => i >= start && written(i));
 
   const functions = countFunctions(wasm);
   const added = [];
@@ -135,11 +179,9 @@ export function guard(wasm, used, breakAt) {
   };
   const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change) : body)), added);
   const { count, body: segments } = writeData(data);
-  const notes = Buffer.from(JSON.stringify({ start, end: memory.length, size: size + EDGE, shift, key, alsoKey, zero }));
-  const section = Buffer.concat([Buffer.of(7), Buffer.from("pyshake"), notes]);
   return Buffer.concat([
-    mapSections(guarded, (id, body) => (id === 11 ? segments : id === 12 ? leb(count) : body)),
-    Buffer.of(0), leb(section.length), section,
+    mapSections(guarded, (id, body) => (isRoom(id, body) ? null : id === 11 ? segments : id === 12 ? leb(count) : body)),
+    custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero }),
   ]);
 }
 
@@ -158,6 +200,7 @@ export function writeData(memory) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [input, output, used, breakAt] = process.argv.slice(2);
-  writeFileSync(output, guard(readFileSync(input), readFileSync(used), Number(breakAt)));
+  const [mode, input, output, last] = process.argv.slice(2);
+  const wasm = readFileSync(input);
+  writeFileSync(output, mode === "reserve" ? reserve(wasm, Number(last)) : guard(wasm, readFileSync(last)));
 }

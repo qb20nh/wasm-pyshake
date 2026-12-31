@@ -8,9 +8,7 @@ export function dataNotes(module) {
 }
 
 /** Call this after the file is loaded, and before any of its code runs. */
-export function prepareData(memory, { start, end, size, shift, key, alsoKey, zero }) {
-  const missing = start + shift + size - memory.buffer.byteLength;
-  if (missing > 0) memory.grow(Math.ceil(missing / 65536));
+export function prepareData(memory, { start, end, shift, key, alsoKey, zero }) {
   const bytes = new Uint8Array(memory.buffer);
   const visit = (ranges, change) => {
     let position = 0;

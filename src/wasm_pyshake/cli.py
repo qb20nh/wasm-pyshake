@@ -61,7 +61,7 @@ def run_build(options: argparse.Namespace) -> None:
     build = toolchain.work / "builds" / options.entry.replace(":", "-")
     shutil.rmtree(build, ignore_errors=True)
     whole = build_whole(toolchain, entry, [*folders, *paths], recipes, build)
-    small = SmallBuild(toolchain, whole)
+    small = SmallBuild(toolchain, whole, options.exact)
     settings = Settings(
         corpus=Corpus(options.corpus or Path(entry.function.__code__.co_filename).parent / "corpus"),
         seconds=options.fuzz_seconds,
@@ -70,7 +70,6 @@ def run_build(options: argparse.Namespace) -> None:
         limit=options.exhaustive_limit,
         mode=options.mode,
         insurance=options.insurance,
-        exact=options.exact,
         same=same,
         folders=[folder if isinstance(folder, Path) else folder[0] / folder[1] for folder in [*folders, *paths]],
     )

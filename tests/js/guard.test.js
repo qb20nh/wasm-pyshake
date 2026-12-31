@@ -1,24 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { guard, READ, readData, WRITTEN } from "../../src/wasm_pyshake/guard.js";
+import { guard, READ, readData, reserve, WRITTEN, WRITTEN_AT_START } from "../../src/wasm_pyshake/guard.js";
 import { dataNotes, prepareData } from "../../src/wasm_pyshake/runtime/exact.js";
 import { trace } from "../../src/wasm_pyshake/trace.js";
 import { assemble, skip } from "./assemble.js";
 
 const TEXT = "abcdefghijklmnopqrstuvwx";
-const make = (body) => assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "${TEXT}") (data (i32.const 60) "\\00\\04")
+const make = (body) => assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "${TEXT}") (data (i32.const 60) "\\00\\04\\00\\00")
   (func (export "f") (param $x i32) (result i32) ${body}))`);
 const start = (bytes) => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
 
 const BREAK = 60; // where the program has the address after its data
 
 /** The exact file for these inputs, and a function that runs it. */
-const exact = (wasm, inputs) => {
+const exact = (original, inputs) => {
+  const wasm = reserve(original, BREAK);
   const traced = start(trace(wasm, 64));
   for (const x of inputs) traced.f(x);
   const notes = new Uint8Array(traced.used.buffer).slice(0, 64).map((note) => [0, WRITTEN, READ][note]);
   notes.fill(READ, BREAK);
-  const file = guard(wasm, notes, BREAK);
+  const file = guard(wasm, notes);
   const run = (x) => {
     const module = new WebAssembly.Module(file);
     const { memory, f } = new WebAssembly.Instance(module, {}).exports;
@@ -94,4 +95,28 @@ test("data that some call writes before it reads it is missing for the others", 
   const wasm = make(`(if (local.get $x) (then (i32.store8 (i32.const 20) (local.get $x)))) (i32.load8_u (i32.const 20))`);
   const { run } = exact(wasm, [7]);
   stops(() => run(0));
+});
+
+test("the program has as much free memory as before", { skip }, () => {
+  const wasm = make("(i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.load (i32.const 60)))");
+  const { run } = exact(wasm, [0]);
+  assert.equal(run(0), start(wasm).f(0));
+});
+
+test("writing below the data does not change the data", { skip }, () => {
+  const wasm = assemble(`(module (memory (export "memory") 1) (data (i32.const 1000) "ab") (data (i32.const 1020) "cdef\\00\\08\\00\\00")
+    (func (export "f") (param $x i32) (result i32)
+      (i32.store (local.get $x) (i32.const 5))
+      (drop (i32.load (i32.const 1024)))
+      (i32.load8_u (i32.const 1020))))`);
+  const roomy = reserve(wasm, 1024);
+  const notes = new Uint8Array(1028);
+  notes.fill(READ, 1020);
+  notes.fill(WRITTEN_AT_START, 0, 200);
+  const module = new WebAssembly.Module(guard(roomy, notes));
+  const { memory, f } = new WebAssembly.Instance(module, {}).exports;
+  const before = dataNotes(module);
+  prepareData(memory, before);
+  assert.equal(before.zero.length, 0);
+  assert.equal(f(4), "c".charCodeAt(0));
 });

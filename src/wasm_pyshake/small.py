@@ -28,7 +28,7 @@ OPTIMISE = ["--mvp-features", *(f"--enable-{name}" for name in FEATURES), "-g"]
 # Functions of main.c that must be able to report what is missing.
 REPORTERS = {"pyshake_stop", "pyshake_left_out"}
 # How often to look for more unused code, which each optimisation can uncover.
-PASSES = 4
+PASSES = 3
 FULL = ("full.wasm", "full.bin")
 SMALL = ("runtime.wasm", "app.bin")
 
@@ -36,7 +36,11 @@ SMALL = ("runtime.wasm", "app.bin")
 class SmallBuild:
     """Collects measurements of a whole build, and writes a small one from them."""
 
-    def __init__(self, toolchain: Toolchain, whole: Whole):
+    def __init__(self, toolchain: Toolchain, whole: Whole, exact: bool = False):
+        """
+        Args:
+            exact: keep no code that did not run, and no data that was not read
+        """
         self.toolchain = toolchain
         self.whole = whole
         self.folder = whole.folder
@@ -51,6 +55,12 @@ class SmallBuild:
         # The first input that ran each block.
         self.first: list[int] = []
         self.shaken: Shaken = whole.shaken
+        self.exact = exact
+        # What all measurements start from.
+        self.source = "whole.wasm"
+        if exact:
+            self.source = "roomy.wasm"
+            self._guard("reserve", "whole.wasm", self.source, self.layout.find("sbrk_val"))
 
     @cached_property
     def layout(self) -> Layout:
@@ -64,7 +74,7 @@ class SmallBuild:
 
     @cached_property
     def marking(self) -> str:
-        blocks.instrument(self.folder / "whole.wasm", self.folder / "marks.wasm")
+        blocks.instrument(self.folder / self.source, self.folder / "marks.wasm")
         return "marks.wasm"
 
     def add(self, inputs: Iterable[dict]) -> None:
@@ -146,7 +156,7 @@ class SmallBuild:
         """Note the Python functions that run, and the names that the program makes up."""
         self._shake(None)
         for _ in range(20):
-            found = run(self.folder, ("whole.wasm", "candidate.bin"), self.new, functions=True)
+            found = run(self.folder, (self.source, "candidate.bin"), self.new, functions=True)
             if not found.functions:
                 raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
             self.functions |= found.functions
@@ -170,26 +180,25 @@ class SmallBuild:
             self.first = self.first or first
         return dict(zip(numbers, found.outcomes, strict=True))
 
-    def write(self, insurance: int = 10, mode: str = "safe", exact: bool = False) -> None:
+    def write(self, insurance: int = 10, mode: str = "safe") -> None:
         """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode.
 
         Args:
-            insurance: how much code that did not run to keep
+            insurance: how much code that did not run to keep, if this is not an exact build
             mode: ``safe`` or ``strip``
-            exact: keep no code that did not run, and no data that was not read
         """
         early = bytes(call < len(self.inputs) / 2 for call in self.first)
         ran = bytes(call != NEVER for call in self.first)
         folder = self.folder
         # The marks of the measuring build have room for more blocks than there are.
-        if not exact:
+        if not self.exact:
             ran = blocks.insure(self.owners, early, ran, insurance, self.reporters)
-        self._strip("whole.wasm", ran)
+        self._strip(self.source, ran)
         self._optimise("stripped.wasm", "optimised.wasm", "-Oz")
         numbers = blocks.constants(folder / "optimised.wasm")
         optimised = (folder / "optimised.wasm").read_bytes()
         (folder / "runtime.wasm").write_bytes(strip_data(optimised, self.layout, numbers))
-        if exact:
+        if self.exact:
             self._remove_unused()
         if mode == "strip":
             self._shake(self.functions, named=True)
@@ -206,21 +215,24 @@ class SmallBuild:
 
     def _remove_unused(self) -> None:
         """Leave out of runtime.wasm all code that did not run, and all data that was not read."""
-        folder, runtime = self.folder, self.folder / "runtime.wasm"
+        folder = self.folder
         for number in range(PASSES):
             ran, found = marks(folder, "runtime.wasm", "app.bin", self.inputs)
             self._expect_same(found.outcomes)
             self._strip("runtime.wasm", ran)
             # The optimiser moves and joins blocks, so the last pass goes without it.
-            if number == PASSES - 1:
-                (folder / "stripped.wasm").replace(runtime)
-            else:
+            if number < PASSES - 1:
                 self._optimise("stripped.wasm", "runtime.wasm", "-Oz")
-        used, found = notes(folder, "runtime.wasm", "app.bin", self.inputs)
+        used, found = notes(folder, "stripped.wasm", "app.bin", self.inputs)
         self._expect_same(found.outcomes)
         (folder / "used").write_bytes(used)
-        guard = blocks.SCRIPT.with_name("guard.js")
-        subprocess.run(["node", guard, runtime, runtime, folder / "used", str(self.layout.find("sbrk_val"))], check=True)
+        self._guard("guard", "stripped.wasm", "runtime.wasm", folder / "used")
+        self._expect_same(self.run(self.inputs, full=False))
+
+    def _guard(self, mode: str, source: str, target: str, last: Path | int) -> None:
+        script = blocks.SCRIPT.with_name("guard.js")
+        command = ["node", script, mode, self.folder / source, self.folder / target, str(last)]
+        subprocess.run(command, check=True)
 
     def _expect_same(self, outcomes: list[Outcome]) -> None:
         for before, now in zip(self.outcomes, outcomes, strict=True):
