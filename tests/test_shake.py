@@ -710,3 +710,26 @@ def test_a_method_that_replaces_one_of_a_c_type_stays():
             time = datetime.datetime(2025, 1, 1, tzinfo=Zone())
             return str(time - datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)), getattr(Names(), method)()
     """, 1)
+
+
+@pytest.mark.parametrize("use", ["name in vars(A)", "name in A.__dict__", "name in dir(A())", "name in dict(inspect.getmembers(A))"])
+def test_names_that_are_looked_for_in_a_class_stay(use):
+    assert_same(f"""
+        import inspect
+        class A:
+            def get_size(self): return 1
+        prefix = "get"
+        def run(x):
+            name = prefix + "_size"
+            return {use}
+    """, 1)
+
+
+def test_looking_at_an_object_does_not_keep_its_methods():
+    result = shaken("""
+        class A:
+            def __init__(self): self.__dict__.update(a=1)
+            def unused(self): return vars(self)
+        def run(x): return A().a
+    """)
+    assert "unused" not in text(result)

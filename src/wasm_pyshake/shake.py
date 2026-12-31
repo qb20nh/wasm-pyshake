@@ -314,6 +314,21 @@ def c_members(c_modules: Set[str]) -> set[str]:
     return names
 
 
+def looks_through_class(node: ast.AST) -> bool:
+    """Such as ``vars(cls)``, ``cls.__dict__`` or ``dir(x)``.
+
+    What ``self`` has in its own dictionary are not methods.
+    """
+    match node:
+        case ast.Attribute(value=value, attr="__dict__") | ast.Call(func=ast.Name(id="vars"), args=[value]):
+            return not (isinstance(value, ast.Name) and value.id == "self")
+        case ast.Call(func=ast.Name(id="dir"), args=[_]):
+            return True
+        case ast.Attribute(attr="getmembers") | ast.Name(id="getmembers") | ast.Attribute(attr="getmembers_static"):
+            return True
+    return False
+
+
 def is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
@@ -468,6 +483,8 @@ class Shaker:
     def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs):
         self.modules = Modules(sources, packages, c_modules, options, ran, lines, named, docs)
         self.c_members = c_members(frozenset(c_modules))
+        # Whether the program looks through the members of its classes.
+        self.looks_through = False
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -579,10 +596,24 @@ class Shaker:
             self.live.add(id(item))
             self.queue.append((item, module, {}))
 
+    def _keep_members(self) -> None:
+        """Keep all methods of the program and its packages, as any name can be looked for."""
+        if self.looks_through:
+            return
+        self.looks_through = True
+        for name in list(self.waiting):
+            items = self.waiting[name]
+            self.waiting[name] = [item for item in items if is_standard(item[1].name)]
+            for item in items:
+                if not is_standard(item[1].name):
+                    self._keep_inside(*item)
+
     def _note(self, node: ast.AST, module: Module, local) -> None:
         """Remember what the program itself, not the standard library, looks at."""
         if is_standard(module.name):
             return
+        if looks_through_class(node):
+            self._keep_members()
         match node:
             case ast.Attribute(attr=name, ctx=ast.Load()):
                 self.reads.add(name)
@@ -762,6 +793,7 @@ class Shaker:
         for item in node.body:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
                 replaces = node.bases and item.name in self.c_members
+                replaces = replaces or (self.looks_through and not is_standard(module.name))
                 if is_dunder(item.name) or item.name in self.attributes or replaces or local:
                     self._keep_inside(item, module, inner)
                 else:
