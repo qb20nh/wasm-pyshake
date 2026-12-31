@@ -31,7 +31,8 @@ def python(code: str) -> str:
 
 
 CALL = """
-import sys, types
+import builtins, sys, types
+builtins.__stand_ins__ = lambda count: tuple(object() for _ in range(count))
 for name, text in sources.items():
     sys.modules.pop(name, None)
 class Finder:

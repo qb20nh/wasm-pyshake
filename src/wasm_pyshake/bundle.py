@@ -64,6 +64,7 @@ def host_c_modules() -> dict[str, set[str]]:
 
 
 def without_line_tables(code: CodeType) -> CodeType:
+    """Tracebacks do without line numbers: they are not worth their size."""
     constants = tuple(
         without_line_tables(item) if isinstance(item, CodeType) else item for item in code.co_consts
     )
@@ -76,8 +77,9 @@ def pack(
     packages: Set[str],
     removed: Set[str] = frozenset(),
     absent: Set[str] = frozenset(),
+    lines: bool = False,
 ) -> bytes:
-    """All modules in one file, which main.c reads.
+    """All modules in one file, which main.c reads. ``lines`` keeps line numbers.
 
     It has the module and name of the entry function, and a filter of the
     ``removed`` names, which does not have the ``absent`` ones by accident. Then follow the number of modules, and for each a name, its code size (negative for a
@@ -87,7 +89,7 @@ def pack(
     result += bloom(removed, absent) + struct.pack("<i", len(modules))
     for name, tree in modules.items():
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
-        data = marshal.dumps(without_line_tables(code))
+        data = marshal.dumps(code if lines else without_line_tables(code))
         size = -len(data) if name in packages else len(data)
         result += name.encode() + b"\0" + struct.pack("<i", size) + data
     return result

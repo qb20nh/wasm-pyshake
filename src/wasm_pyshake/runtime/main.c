@@ -9,7 +9,7 @@ enum kind { BYTES, TEXT, ERROR };
 
 static PyObject *function;
 static const char *module_name, *function_name; /* of the entry function */
-static PyObject *ran; /* code by address, while a build looks for functions that run */
+static PyObject *ran; /* what ran, while a build looks for that */
 static const unsigned char *filter; /* of names that this build left out */
 static char missing[256];           /* what a build without it needed */
 static PyObject *result; /* bytes */
@@ -116,17 +116,61 @@ static PyMethodDef left_out_method = {
     "__left_out__", _PyCFunction_CAST(pyshake_left_out), METH_FASTCALL, NULL,
 };
 
+/* These stand for whole functions that no measurement ran. They are descriptors
+ * like functions, so that classes treat them alike, and each is an object of its
+ * own. Calling one, or asking it for anything that a function has, stops. */
+static PyObject *stand_in_call(PyObject *self, PyObject *arguments, PyObject *keywords) {
+    pyshake_stop("function ", "");
+}
+static PyObject *stand_in_get(PyObject *self, PyObject *object, PyObject *type) {
+    return Py_NewRef(self);
+}
+static PyObject *stand_in_attribute(PyObject *self, PyObject *name) {
+    if (PyUnicode_EqualToUTF8(name, "__class__")) {
+        return Py_NewRef((PyObject *)&PyFunction_Type);
+    }
+    PyObject *value = PyObject_GenericGetAttr(self, name);
+    /* Every member of an abstract class is asked for this one. */
+    if (!value && !PyUnicode_EqualToUTF8(name, "__isabstractmethod__")) {
+        pyshake_stop("function ", "");
+    }
+    return value;
+}
+static PyTypeObject stand_in_type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "function",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_call = stand_in_call,
+    .tp_descr_get = stand_in_get,
+    .tp_getattro = stand_in_attribute,
+};
+
+/* A tuple with this many of them. */
+static PyObject *make_stand_ins(PyObject *self, PyObject *count) {
+    Py_ssize_t size = PyLong_AsSsize_t(count);
+    PyObject *result = PyTuple_New(size);
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyTuple_SET_ITEM(result, i, PyObject_New(PyObject, &stand_in_type));
+    }
+    return result;
+}
+static PyMethodDef stand_ins_method = {"__stand_ins__", make_stand_ins, METH_O, NULL};
+
 EMSCRIPTEN_KEEPALIVE const char *missing_name(void) { return missing; }
 
 /* The first address that the program has not used yet. */
 EMSCRIPTEN_KEEPALIVE uintptr_t heap_end(void) { return (uintptr_t)sbrk(0); }
 
 static int note_call(PyObject *unused, PyFrameObject *frame, int event, PyObject *argument) {
-    if (event == PyTrace_CALL) {
+    if (event == PyTrace_CALL || event == PyTrace_LINE) {
         /* Equal code is not the same code, so go by its address. */
         PyCodeObject *code = PyFrame_GetCode(frame);
-        PyObject *key = PyLong_FromVoidPtr(code);
-        PyDict_SetItem(ran, key, (PyObject *)code);
+        int line = event == PyTrace_LINE ? PyFrame_GetLineNumber(frame) : 0;
+        PyObject *key = PyLong_FromLongLong(((long long)(uintptr_t)code << 24) + line);
+        if (!PyDict_Contains(ran, key)) {
+            PyDict_SetItem(ran, key, (PyObject *)code);
+        }
         Py_DECREF(key);
         Py_DECREF(code);
     }
@@ -136,10 +180,11 @@ static int note_call(PyObject *unused, PyFrameObject *frame, int event, PyObject
 /* Call this before start_python() to have functions_ran(). */
 EMSCRIPTEN_KEEPALIVE void record_functions(void) { ran = Py_True; }
 
-/* A line with module, name and first line of every function that ran, and a line
- * with a question mark and a name for every name that was missing. */
+/* A line with module, name and first line of every function that ran, one with an
+ * empty name for every line that ran, and one with a question mark and a name for
+ * every name that was missing. */
 EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
-    PyEval_SetProfile(NULL, NULL);
+    PyEval_SetTrace(NULL, NULL);
     PyObject *lines = PyBytes_FromString(""), *key, *value;
     Py_ssize_t position = 0;
     while (PyDict_Next(ran, &position, &key, &value)) {
@@ -148,9 +193,10 @@ EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
             continue;
         }
         PyCodeObject *code = (PyCodeObject *)value;
+        int line = PyLong_AsLongLong(key) & 0xffffff;
         PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat(
-            "%s\t%s\t%d\n", PyUnicode_AsUTF8(code->co_filename), PyUnicode_AsUTF8(code->co_name),
-            code->co_firstlineno));
+            "%s\t%s\t%d\n", PyUnicode_AsUTF8(code->co_filename),
+            line ? "" : PyUnicode_AsUTF8(code->co_name), line ? line : code->co_firstlineno));
     }
     Py_XSETREF(result, lines);
     return TEXT;
@@ -217,10 +263,14 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
     PyObject *method = PyCFunction_New(&left_out_method, NULL);
     PyDict_SetItemString(builtins, left_out_method.ml_name, method);
     Py_DECREF(method);
+    PyType_Ready(&stand_in_type);
+    method = PyCFunction_New(&stand_ins_method, NULL);
+    PyDict_SetItemString(builtins, stand_ins_method.ml_name, method);
+    Py_DECREF(method);
     Py_DECREF(builtins);
     if (ran) {
         ran = PyDict_New();
-        PyEval_SetProfile(note_call, NULL);
+        PyEval_SetTrace(note_call, NULL);
     }
     PyObject *module = PyImport_ImportModule(module_name);
     if (module) {

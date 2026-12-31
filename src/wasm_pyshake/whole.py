@@ -84,7 +84,7 @@ def build_whole(
     (out / "full.bin").write_bytes(pack_all(start, sources, packages))
     linked = link(toolchain, interpreter, recipes)
     for path in linked.iterdir():
-        if path.suffix in (".wasm", ".mjs", ".map"):
+        if path.suffix in (".wasm", ".mjs", ".map", ".json"):
             (out / path.name).unlink(missing_ok=True)
             (out / path.name).symlink_to(path)
     absent = shaken.c_modules - c_modules.keys()

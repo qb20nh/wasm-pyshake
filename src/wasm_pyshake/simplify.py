@@ -261,6 +261,9 @@ def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
         for name, value in fields
         if value is not None and not (isinstance(value, ast.Call) and last_name(value) == "field")
     ]
+    for item in methods:
+        # A measurement may have seen the one that ``dataclasses`` makes instead.
+        item.stays = getattr(item, "name", "") == "__init__"
     node.body = [*without_fields(node, fields), *place(defaults, node), *place(methods, node)]
     node.decorator_list.remove(call)
 

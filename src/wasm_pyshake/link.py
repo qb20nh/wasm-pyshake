@@ -5,13 +5,17 @@ It is the same for every program that uses these libraries.
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
 
-from wasm_pyshake.blocks import instrument
+from wasm_pyshake.blocks import constants, instrument
 from wasm_pyshake.recipes import Recipe, cpython
 from wasm_pyshake.toolchain import COMMON, Toolchain
 
 RUNTIME = Path(__file__).with_name("runtime")
+STACK = 5 << 20
+MOVE = 1 << 16
 
 
 def module_table(modules: dict[str, str]) -> str:
@@ -27,10 +31,12 @@ def module_table(modules: dict[str, str]) -> str:
 
 
 def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path:
-    """The folder with ``whole.wasm``, ``runtime.mjs``, ``whole.map`` and ``marking.wasm``.
+    """The folder with ``whole.wasm``, ``runtime.mjs`` and what goes with them.
 
     It has every C module that there is, because code that no measurement ran can
-    need any of them. ``marking.wasm`` also marks the blocks of code that run.
+    need any of them. ``marking.wasm`` also marks the blocks of code that run,
+    ``whole.map`` tells where the data is, and ``plain.json`` has the numbers in the
+    code that are certainly not addresses.
     """
     include = cpython.includes(interpreter)
     modules = cpython.modules(interpreter)
@@ -43,20 +49,40 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
     flags = [
         "-O3", *COMMON, "-lm", "--profiling-funcs",
         "-sMODULARIZE", "-sEXPORT_ES6", "-sENVIRONMENT=web,worker,node", "-sFILESYSTEM=0",
-        "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=2GB", "-sSTACK_SIZE=5MB",
+        "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=2GB",
         "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8",
     ]  # fmt: skip
 
+    # With the stack first, all data is above 5 MB, where few ordinary numbers are.
+    flags += ["-Wl,--stack-first"]
+
     def build(folder: Path) -> None:
         (folder / "table.c").write_text(table)
-        toolchain.run(
-            "emcc", *flags, "-Wl,--emit-relocs", f"-Wl,-Map={folder / 'whole.map'}",
-            *(f"-I{path}" for path in include), RUNTIME / "main.c", folder / "table.c", *archives,
-            "-o", folder / "runtime.mjs", log="link",
-        )  # fmt: skip
+        (folder / "moved").mkdir()
+
+        def one(target: Path, stack: int) -> None:
+            toolchain.run(
+                "emcc", *flags, f"-sSTACK_SIZE={stack}",
+                "-Wl,--emit-relocs", f"-Wl,-Map={target / 'whole.map'}",
+                *(f"-I{path}" for path in include), RUNTIME / "main.c", folder / "table.c", *archives,
+                "-o", target / "runtime.mjs", log=f"link-{target.name}",
+            )  # fmt: skip
+
+        one(folder, STACK)
+        # The same again, with all data moved up. An address in the code moves too,
+        # but an ordinary number does not.
+        one(folder / "moved", STACK + MOVE)
         (folder / "runtime.wasm").replace(folder / "whole.wasm")
+        moved = set(constants(folder / "moved" / "runtime.wasm"))
+        plain = [
+            number
+            for number in constants(folder / "whole.wasm")
+            if number in moved and (number + MOVE) % 2**32 not in moved
+        ]
+        (folder / "plain.json").write_text(json.dumps(plain))
+        shutil.rmtree(folder / "moved")
         instrument(folder / "whole.wasm", folder / "marking.wasm")
 
     # The folders of the archives are named after what is in them.
-    key = [*flags, table, (RUNTIME / "main.c").read_bytes(), *map(str, archives)]
+    key = [*flags, f"{STACK} {MOVE}", table, (RUNTIME / "main.c").read_bytes(), *map(str, archives)]
     return toolchain.cached("whole", key, build)

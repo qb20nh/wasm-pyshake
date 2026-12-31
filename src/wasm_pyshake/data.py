@@ -48,9 +48,11 @@ class Layout:
     Args:
         wasm: a file linked with ``--emit-relocs``
         link_map: what the linker wrote for ``-Map``
+        plain: numbers in the code that are certainly not addresses
     """
 
-    def __init__(self, wasm: bytes, link_map: str):
+    def __init__(self, wasm: bytes, link_map: str, plain: Iterable[int] = ()):
+        self.plain = set(plain)
         notes = custom_sections(wasm)
         names, symbols = read_linking(notes["linking"])
         rows = [
@@ -113,6 +115,8 @@ class Layout:
             if number < self.starts[0]:
                 continue  # Too small for an address.
             exact = self.code.get(number, set())
+            if number in self.plain and not exact:
+                continue
             found |= exact | self.around(number, 0 if exact else SLACK)
         queue = list(found)
         while queue:

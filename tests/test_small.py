@@ -16,7 +16,9 @@ SOURCE = '''
 import gc
 import importlib
 import math
+import enum
 import sys
+import types
 from shapes import circle
 
 count = 0
@@ -25,6 +27,24 @@ cache = {}
 
 class Node:
     pass
+
+
+class Shape:
+    area = "area"
+
+    def name(self):
+        return "shape"
+
+    def side(self):
+        return "side"
+
+
+class Colour(enum.Enum):
+    RED = 1
+    BLUE = 2
+
+    def label(self):
+        return self.name.lower()
 
 
 def handler_a(x):
@@ -64,6 +84,17 @@ def run(way, x):
                 return sys.modules["sha" + "pes"].unused()
             except AttributeError:
                 return "lost"
+        case "methods":
+            shape = Shape()
+            return [shape.area, shape.name(), str(shape), shape.side][x and 1]
+        case "function name":
+            return handler_a.__name__
+        case "same":
+            return str(Shape.name is Shape.side)
+        case "is function":
+            return str(isinstance(handler_a, types.FunctionType))
+        case "enum":
+            return ",".join(item.name for item in Colour) if x else Colour.RED.label()
         case "count":
             return str(count)
         case "loops":

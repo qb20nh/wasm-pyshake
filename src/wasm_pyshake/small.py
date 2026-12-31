@@ -10,7 +10,8 @@ from pathlib import Path
 from wasm_pyshake import blocks
 from wasm_pyshake.bundle import pack
 from wasm_pyshake.data import Layout, strip_data, without_notes
-from wasm_pyshake.shake import Function, Shaken, shake
+from wasm_pyshake.prove import prove
+from wasm_pyshake.shake import Function, Line, Shaken, shake
 from wasm_pyshake.toolchain import Toolchain
 from wasm_pyshake.verify import NEVER, Outcome, run
 from wasm_pyshake.wasm import function_names, imported_functions
@@ -33,6 +34,7 @@ class SmallBuild:
         self.inputs: list[dict] = []
         self.new: list[dict] = []
         self.functions: set[Function] = set()
+        self.lines: set[Line] = set()
         # Names that the program puts together, and names that nothing has.
         self.names: set[str] = set()
         self.absent: set[str] = set()
@@ -42,7 +44,9 @@ class SmallBuild:
 
     @cached_property
     def layout(self) -> Layout:
-        return Layout((self.folder / "whole.wasm").read_bytes(), (self.folder / "whole.map").read_text())
+        read = self.folder.joinpath
+        plain = json.loads(read("plain.json").read_text())
+        return Layout(read("whole.wasm").read_bytes(), read("whole.map").read_text(), plain)
 
     @cached_property
     def owners(self) -> list[int]:
@@ -71,9 +75,11 @@ class SmallBuild:
         whole = self.whole
         modules = sorted(self.names & whole.sources.keys())
         roots = [whole.entry, *((name, "") for name in modules)]
-        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, named)
-        data = pack(whole.entry, self.shaken.modules, self.shaken.packages, self.shaken.removed, self.absent)
-        name = "candidate.bin" if functions is None else "app.bin"
+        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, self.lines, named)
+        first = functions is None
+        shaken = self.shaken
+        data = pack(whole.entry, shaken.modules, shaken.packages, shaken.removed, self.absent, lines=first)
+        name = "candidate.bin" if first else "app.bin"
         (self.folder / name).write_bytes(data)
 
     def _learn_names(self, names: Iterable[str]) -> None:
@@ -90,8 +96,10 @@ class SmallBuild:
         for text in {outcome.missing for outcome in outcomes if outcome.missing}:
             kind, _, what = text.partition(" ")
             if kind == "function":
+                # A function, or a branch of it that starts on this line.
                 module, name, line = what.split("\t")
                 self.functions.add((module, name, int(line)))
+                self.lines.add((module, int(line)))
             elif kind == "name":
                 self._learn_names([what])
 
@@ -102,32 +110,53 @@ class SmallBuild:
         """
         if not self.new:
             return []
+        self._find_functions()
+        self._shake(self.functions)
+        start = len(self.inputs)
+        self.inputs += self.new
+        self.new = []
+        outcomes = self._mark(list(range(start, len(self.inputs))))
+        waiting = [i for i, outcome in outcomes.items() if outcome.missing]
+        for _ in range(20):
+            if not waiting:
+                break
+            # Once more, with the names of the functions that were left out.
+            self._shake(self.functions, named=True)
+            calls = [self.inputs[i] for i in waiting]
+            self._learn(run(self.folder, (self.marking, "app.bin"), calls).outcomes)
+            self._shake(self.functions)
+            # Other functions can change how the program starts: mark that again too.
+            outcomes |= self._mark(sorted({0, *waiting}))
+            waiting = [i for i in waiting if outcomes[i].missing]
+        else:
+            raise SystemExit(f"The program needs other names every time it runs: {outcomes[waiting[0]].missing}")
+        return [outcomes[i] for i in range(start, len(self.inputs))]
+
+    def _find_functions(self) -> None:
+        """Note the Python functions that run, and the names that the program makes up."""
         self._shake(None)
         for _ in range(20):
             found = run(self.folder, ("whole.wasm", "candidate.bin"), self.new, functions=True)
             self.functions |= found.functions
-            if not found.names:
-                break
+            self.lines |= found.lines
+            before = len(self.names)
             self._learn_names(found.names)
+            if len(self.names) == before:
+                return
+            # The program went on without them, so what it did then does not count for much.
             self._shake(None)
-        for _ in range(20):
-            self._shake(self.functions)
-            # Other functions can change how the program starts: measure that again.
-            inputs = [*self.inputs[:1], *self.new]
-            found = run(self.folder, (self.marking, "app.bin"), inputs, cover=True)
-            if not any(outcome.missing for outcome in found.outcomes):
-                break
-            # Once more, with the names of the functions that were left out.
-            self._shake(self.functions, named=True)
-            self._learn(run(self.folder, (self.marking, "app.bin"), inputs).outcomes)
+        raise SystemExit("The program asks for other names every time it runs")
+
+    def _mark(self, numbers: list[int]) -> dict[int, Outcome]:
+        """Note the first input that runs each block, for the inputs with these numbers."""
+        calls = [self.inputs[i] for i in numbers]
+        found = run(self.folder, (self.marking, "app.bin"), calls, cover=True)
+        first = [NEVER if call == NEVER else numbers[call] for call in found.first]
+        if self.first and first:
+            self.first = [min(pair) for pair in zip(self.first, first, strict=True)]
         else:
-            raise SystemExit("The program needs other names every time it runs")
-        offset = len(self.inputs)
-        moved = [NEVER if call == NEVER else call + offset for call in found.first]
-        self.first = [min(pair) for pair in zip(self.first, moved)] if self.first else moved
-        self.inputs += self.new
-        self.new = []
-        return found.outcomes[len(inputs) - (len(self.inputs) - offset) :]
+            self.first = self.first or first
+        return dict(zip(numbers, found.outcomes, strict=True))
 
     def write(self, insurance: int = 150, mode: str = "safe") -> None:
         """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode."""
@@ -137,6 +166,7 @@ class SmallBuild:
         # The marks of the measuring build have room for more blocks than there are.
         marks = blocks.insure(self.owners, early, marks, insurance, self.reporters)
         blocks.strip(folder / "whole.wasm", marks, folder / "stripped.wasm")
+        prove(self.toolchain, folder / "whole.wasm", folder / "stripped.wasm")
         self._optimise("stripped.wasm", "optimised.wasm", "-Oz")
         numbers = blocks.constants(folder / "optimised.wasm")
         optimised = (folder / "optimised.wasm").read_bytes()

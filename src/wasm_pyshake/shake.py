@@ -14,8 +14,8 @@ import ast
 import builtins
 import re
 import sys
-from collections import defaultdict
-from collections.abc import Set
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Set
 from dataclasses import dataclass, field
 
 from wasm_pyshake.simplify import (
@@ -43,9 +43,13 @@ REFLECTION = {"vars", "dir", "globals", "locals"}
 FIELD_READERS = {"fields", "asdict", "astuple", "replace", "is_dataclass"}
 # What a call to a function that was left out does. main.c defines it.
 LEFT_OUT = "__left_out__"
+# Makes objects that stand for such functions, which take less room.
+STAND_INS = "__stand_ins__"
 # A function: its module, its name without the class, and its first line. The
 # compiler merges equal functions of a module, so it can give a wrong class.
 Function = tuple[str, str, int]
+# A line that ran: its module and number.
+Line = tuple[str, int]
 ANNOTATION_READERS = {"get_type_hints", "get_annotations", "signature", "Signature"}
 
 
@@ -82,6 +86,7 @@ def shake(
     c_names: Set[str] = frozenset(),
     names: Set[str] = frozenset(),
     ran: Set[Function] | None = None,
+    lines: Set[Line] = frozenset(),
     named: bool = False,
 ) -> Shaken:
     """Keep what ``roots`` need: pairs of a module and a name, or an empty name for
@@ -96,11 +101,12 @@ def shake(
         names: names that the program puts together while it runs. Everything with
             such a name stays
         ran: if given, all other functions lose their bodies
+        lines: the lines that ran. Branches without any lose their bodies too
         named: whether what is left of them has their name
     """
     options = Options()
     while True:
-        shaker = Shaker(sources, packages, c_modules, options, ran, named)
+        shaker = Shaker(sources, packages, c_modules, options, ran, lines, named)
         shaker.names = names
         for name in names:
             shaker.use_attribute(name)
@@ -125,13 +131,14 @@ def shake(
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
-    def __init__(self, sources, packages, c_modules, options: Options, ran, named):
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named):
         super().__init__()
         self.sources = sources
         self.packages = packages
         self.c_modules = c_modules
         self.options = options
         self.ran = ran
+        self.lines = lines
         self.named = named
 
     def __contains__(self, name: object) -> bool:
@@ -144,7 +151,8 @@ class Modules(dict[str, Module]):
         tree = simplify(self.sources[name], self.options)
         resolve_c_modules(tree, self.c_modules, self.sources)
         if self.ran is not None and name != IMPORTLIB:
-            empty_unused(tree, name, self.ran, self.named)
+            ast.fix_missing_locations(tree)
+            empty_unused(tree, name, self.ran, self.lines, self.named)
         module = self[name] = Module(name, name in self.packages, split_imports(tree))
         index(module, module.tree.body)
         if not is_standard(name):
@@ -152,19 +160,77 @@ class Modules(dict[str, Module]):
         return module
 
 
-def empty_unused(tree: ast.Module, module: str, ran: Set[Function], named: bool) -> None:
-    """Take out the body of every function that did not run."""
-    for node in ast.walk(tree):
-        if not isinstance(node, FUNCTIONS):
-            continue
+def empty_unused(
+    tree: ast.Module, module: str, ran: Set[Function], lines: Set[Line], named: bool
+) -> None:
+    """Take out the body of every function and branch that did not run."""
+    functions = [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
+    for node in functions:
         line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
         # Making a generator or a coroutine does not count as running it.
         starts_later = isinstance(node, ast.AsyncFunctionDef) or any(
             isinstance(item, (ast.Yield, ast.YieldFrom)) for item in own_nodes(node.body)
         )
-        if (module, node.name, line) not in ran and not starts_later:
-            name = repr(f"{module}\t{node.name}\t{line}".encode()) if named else ""
-            node.body = place(parse_statements(f"{LEFT_OUT}({name})"), node)
+        stays = starts_later or getattr(node, "stays", False)
+        if (module, node.name, line) not in ran and not stays:
+            node.body = [left_out(node, module, node.name, named)]
+            node.gone = not node.decorator_list and not named
+        elif any((module, item.lineno) in lines for item in node.body):
+            empty_branches(node, module, lines, named)
+
+
+def left_out(at: ast.stmt, module: str, name: str, named: bool) -> ast.stmt:
+    text = repr(f"{module}\t{name}\t{at.lineno}".encode()) if named else ""
+    return place(parse_statements(f"{LEFT_OUT}({text})"), at)[0]
+
+
+# These make a whole function behave in another way, wherever they are in it.
+CHANGE_FUNCTION = (ast.Yield, ast.YieldFrom, ast.Await, ast.Global, ast.Nonlocal)
+
+
+def empty_branches(function, module: str, lines: Set[Line], named: bool) -> None:
+    """Take out the branches of a function whose lines did not run."""
+    for node in own_nodes(function.body):
+        if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+            continue
+        header = node.pattern.lineno if isinstance(node, ast.match_case) else getattr(node, "lineno", 0)
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(node, name, None)
+            if not isinstance(block, list) or not block:
+                continue
+            spans = {n for item in block for n in range(item.lineno, item.end_lineno + 1)}
+            # On the line of its header, a branch cannot be told apart.
+            if header in spans or any((module, n) in lines for n in spans):
+                continue
+            inside = list(own_nodes(block))
+            if all(isinstance(item, (ast.Pass, ast.Break, ast.Continue)) for item in block) or any(
+                isinstance(item, CHANGE_FUNCTION) for item in inside
+            ):
+                continue
+            own = names_bound(inside)
+            block[:] = [left_out(block[0], module, function.name, named)]
+            # A name that a function sets anywhere is its own everywhere in it.
+            if lost := own - names_bound(own_nodes(function.body)):
+                keep = parse_statements(f"if 0: {' = '.join(sorted(lost))} = 0")
+                block += place(keep, block[0])
+
+
+def names_bound(nodes: Iterable[ast.AST]) -> set[str]:
+    """The names that these parts of a function set."""
+    names = set()
+    for node in nodes:
+        match node:
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+                names.add(name)
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+                names.add(node.name)
+            case ast.ExceptHandler(name=str(name)) | ast.MatchStar(name=str(name)):
+                names.add(name)
+            case ast.MatchAs(name=str(name)) | ast.MatchMapping(rest=str(name)):
+                names.add(name)
+            case ast.Import() | ast.ImportFrom():
+                names |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
+    return names - {"*"}
 
 
 def imports_for_effect(module: Module, source: str) -> list[ast.stmt]:
@@ -337,8 +403,8 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 
 
 class Shaker:
-    def __init__(self, sources, packages, c_modules, options: Options, ran, named):
-        self.modules = Modules(sources, packages, c_modules, options, ran, named)
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named):
+        self.modules = Modules(sources, packages, c_modules, options, ran, lines, named)
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -403,7 +469,7 @@ class Shaker:
         self.use_module(module.name)
         for item in module.scope.get(name, []):
             self._keep(item, module)
-        if name not in module.scope and not hasattr(builtins, name):
+        if name not in module.scope and not hasattr(builtins, name) and not is_dunder(name):
             for star in module.stars:
                 if star in self.modules:
                     self.use_name(self.modules[star], name)
@@ -663,7 +729,7 @@ class Shaker:
             module = self.modules[name]
             removed |= self._removed_names(module)
             self._trim_all(module)
-            module.tree.body = self._filter(module.tree.body)
+            module.tree.body = with_stand_ins(self._filter(module.tree.body))
             modules[name] = ast.fix_missing_locations(module.tree)
         removed |= self.modules.sources.keys() - modules.keys()
         packages = self.modules.packages & modules.keys()
@@ -721,16 +787,40 @@ class Shaker:
             elif id(item) in self.live:
                 for part in ast.walk(item):
                     if isinstance(part, ast.ClassDef):
-                        part.body = [
+                        members = [
                             member
                             for member in part.body
                             if id(member) in self.live
                             or not isinstance(member, (*FUNCTIONS, ast.ClassDef))
-                        ] or [ast.Pass()]
+                        ]
+                        part.body = with_stand_ins(members) or [ast.Pass()]
                     elif isinstance(part, FUNCTIONS) and not part.body:
                         part.body = [ast.Pass()]
                 kept.append(item)
         return kept
+
+
+def with_stand_ins(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Replace the functions of a module or class that are gone by one statement."""
+    names = Counter(name for item in body for name in names_bound([item]))
+    for item in body:  # Blocks in it can set names too.
+        if isinstance(item, (ast.If, ast.Try, ast.With, ast.For, ast.While, ast.Match, ast.Assign)):
+            names.update(names_bound(own_nodes([item])))
+    gone = [
+        item
+        for item in body
+        if getattr(item, "gone", False) and names[item.name] == 1 and item.name != "__new__"
+    ]
+    if not gone:
+        return body
+    targets = ", ".join(item.name for item in gone)
+    line = parse_statements(f"{targets}, = {STAND_INS}({len(gone)})")
+    ids = {id(item) for item in gone}
+    result = [item for item in body if id(item) not in ids]
+    # They must be there before anything uses them.
+    start = next(i for i, item in enumerate(body) if id(item) in ids)
+    start -= sum(id(item) in ids for item in body[:start])
+    return [*result[:start], *place(line, gone[0]), *result[start:]]
 
 
 def may_have_effects(node: ast.expr) -> bool:

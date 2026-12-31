@@ -376,7 +376,7 @@ def test_functions_that_did_not_run_lose_their_bodies():
     ran = {("app", "run", 3), ("app", "helper", 6)}
     result = shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(), ran=ran)
     assert "csv" not in result.modules
-    assert "def other():\n    __left_out__()" in text(result)
+    assert "other, = __stand_ins__(1)" in text(result)
     assert outcomes({"app": text(result)}, [1]) == ["1"]
 
 
@@ -399,7 +399,7 @@ def test_functions_that_did_not_run_are_told_apart_by_line():
     result = shake([("app", "run"), ("app", "show")], sources | {"app": dedent(source)}, packages,
                    host_c_modules(), ran={("app", "run", 7), ("app", "_replace", 5), ("app", "show", 11)})  # fmt: skip
     first, second = text(result).split("class B")
-    assert "def _replace(self, /, **kwds):\n        __left_out__()" in first
+    assert "_replace, " in first and "__stand_ins__(" in first
     assert "kwds.pop" in second
     assert "yield 1" in second and "async def soon():\n    return 1" in second
 
@@ -463,3 +463,128 @@ def test_names_made_through_globals_stay():
         CODES = make("FIRST", "SECOND")
         def unused(): return 1
     """)
+
+
+def test_init_of_a_dataclass_stays_although_it_was_not_seen():
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    source = """
+        from dataclasses import dataclass
+        @dataclass
+        class A:
+            a: int
+        def run(x): return A(x).a
+    """
+    sources, packages = stdlib()
+    result = shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(),
+                   ran={("app", "run", 6)})  # fmt: skip
+    assert outcomes({"app": text(result)}, [3]) == ["3"]
+    assert "__eq__" in text(result) and "other.a" not in text(result)
+
+
+def without_lines(source, lines, ran=("run",)):
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    functions = {
+        ("app", node.name, node.lineno)
+        for node in ast.walk(ast.parse(dedent(source)))
+        if isinstance(node, ast.FunctionDef) and node.name in ran
+    }
+    return shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(),
+                 ran=functions, lines={("app", line) for line in lines})  # fmt: skip
+
+
+BRANCHES = """
+    import csv
+    def run(x):
+        if x == 1:
+            return "one"
+        elif x == 2:
+            y = csv.reader([])
+            return "two"
+        for item in ():
+            print(item)
+        else:
+            z = 5
+        try:
+            w = int(x)
+        except TypeError as error:
+            return csv.writer(error)
+        match x:
+            case 7:
+                return "seven"
+            case _:
+                pass
+        if x == 8: return "eight"
+        return "other"
+"""
+
+
+def test_branches_without_lines_lose_their_bodies():
+    result = without_lines(BRANCHES, {4, 6, 9, 12, 13, 14, 17, 18, 22, 23, 24})
+    code = text(result)
+    assert "csv" not in result.modules
+    assert '"one"' not in code and "'one'" not in code and "'two'" not in code and "'seven'" not in code
+    # This one shares its line with the condition.
+    assert "'eight'" in code and "'other'" in code
+    assert outcomes({"app": code}, [9]) == ["'other'"]
+    assert "NameError: name '__left_out__'" in outcomes({"app": code}, [1])[0]
+
+
+def test_names_of_a_branch_that_is_gone_stay_local():
+    source = """
+        y = "global"
+        def run(x):
+            if x:
+                y = 1
+            return y
+    """
+    code = text(without_lines(source, {4, 6}))
+    assert outcomes({"app": code}, [0])[0].startswith("UnboundLocalError")
+
+
+def test_a_branch_that_makes_a_generator_stays():
+    source = """
+        def run(x):
+            return list(make(x))
+        def make(x):
+            if x:
+                yield 1
+            print
+    """
+    code = text(without_lines(source, {3, 5, 7}, ran=("run", "make")))
+    assert outcomes({"app": code}, [0, 1]) == ["[]", "[1]"]
+
+
+def test_functions_that_are_gone_share_one_statement():
+    result = without_lines("""
+        def helper(): return 1
+        class A:
+            def one(self): return 1
+            limit = 3
+            def two(self): return 2
+            @property
+            def three(self): return 3
+            def run(self): return 4
+        def run(x):
+            a = A()
+            if x: return a.one(), a.two(), a.three, helper()
+            return a.run()
+    """, {10, 11, 12})
+    code = text(result)
+    assert "one, two = __stand_ins__(2)" in code and "helper, = __stand_ins__(1)" in code
+    assert "def three(self):" in code
+    assert outcomes({"app": code}, [0]) == ["4"]
+
+
+def test_a_function_that_is_defined_twice_keeps_its_place():
+    result = without_lines("""
+        def value(): return 1
+        try:
+            value = value.__name__
+        except TypeError:
+            pass
+        def run(x): return value
+    """, {7})
+    assert "def value():" in text(result)

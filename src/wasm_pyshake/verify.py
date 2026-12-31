@@ -74,6 +74,7 @@ class Measured:
     outcomes: list[Outcome]
     first: list[int]  # for each block, the first call that ran it
     functions: set[tuple[str, str, int]]
+    lines: set[tuple[str, int]]
     names: set[str]  # that the program asked for, but that were left out
 
 
@@ -92,7 +93,7 @@ def run(
         small: the names of its wasm file and its Python code
         full: the same for the build to turn to when code is missing
         cover: whether the wasm file marks its blocks
-        functions: whether to note the Python functions that run
+        functions: whether to note the Python functions and lines that run
     """
     jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
 
@@ -126,6 +127,7 @@ def run(
     outcomes = [Outcome()] * len(inputs)
     first: list[int] = []
     ran: set[tuple[str, str, int]] = set()
+    lines: set[tuple[str, int]] = set()
     names: set[str] = set()
     for number, (own, marks, text) in enumerate(parts):
         outcomes[number::jobs] = own
@@ -142,8 +144,11 @@ def run(
                 names.add(line[1:])
                 continue
             module, name, number_of_line = line.split("\t")
-            ran.add((module, name, int(number_of_line)))
-    return Measured(outcomes, first, ran, names)
+            if name:
+                ran.add((module, name, int(number_of_line)))
+            else:
+                lines.add((module, int(number_of_line)))
+    return Measured(outcomes, first, ran, lines, names)
 
 
 def read_outcome(line: dict) -> Outcome:
