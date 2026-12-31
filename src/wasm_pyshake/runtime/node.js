@@ -163,7 +163,8 @@ const call = async (data) => {
     }
     if (!outcome) {
       line.error = `${error.name}: ${error.message}`;
-      if (error.trace) line.trace = error.trace;
+      const trace = error.trace ?? (error instanceof PythonError ? undefined : error.stack);
+      if (trace) line.trace = trace;
     }
   }
   if (outcome) Object.assign(line, { text: outcome.text, result: Buffer.from(outcome.bytes).toString("base64") });

@@ -106,10 +106,6 @@ export async function startInstance(createModule, wasm, app, record = false, sta
     module.HEAPU8.set(bytes, address);
     return address;
   };
-  const read = () => {
-    const start = module._result_data();
-    return module.HEAPU8.slice(start, start + module._result_size());
-  };
   /** Run C code, and turn what stops it into an error with a reason. */
   const guard = (run) => {
     try {
@@ -124,6 +120,12 @@ export async function startInstance(createModule, wasm, app, record = false, sta
       throw new MissingCode(new TextDecoder().decode(bytes), error);
     }
   };
+  // Any function can turn out to be missing, also in here.
+  const read = () =>
+    guard(() => {
+      const start = module._result_data();
+      return module.HEAPU8.slice(start, start + module._result_size());
+    });
   const failure = () => new PythonError(new TextDecoder().decode(read()));
 
   /** Text with the functions that ran since the start. Needs ``record``. */
@@ -150,7 +152,7 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   const reset = () => {
     // Notes about functions must last from call to call.
     if (!used || record) return;
-    const last = module._heap_end();
+    const last = guard(() => module._heap_end());
     module.HEAPU8.set(saved);
     module.HEAPU8.fill(0, saved.length, last);
     used = false;

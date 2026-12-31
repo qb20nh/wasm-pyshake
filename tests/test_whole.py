@@ -1,5 +1,6 @@
 """Builds whole programs and compares them with ordinary Python."""
 
+import json
 import types
 from itertools import islice, product
 from pathlib import Path
@@ -205,3 +206,14 @@ def run(x):
     (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
     assert found.error is None
     assert eval(found.result) == ["OSError", "gaierror", "URLError", "AF_INET"]
+
+
+def test_nothing_about_the_computer_or_the_browser_reaches_the_program(toolchain, tmp_path_factory, monkeypatch):
+    # Emscripten tells the language and the address of the page. That moves everything in
+    # memory, and an exact build then runs code that no measurement saw.
+    folder = tmp_path_factory.mktemp("environment")
+    (folder / "environment_app.py").write_text("import os, json\ndef run(x): return json.dumps(dict(os.environ))\n")
+    build_whole(toolchain, Entry("environment_app", "run", None, {}), [folder], [], folder / "out")
+    monkeypatch.setenv("LC_ALL", "ko_KR.UTF-8")
+    (outcome,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
+    assert json.loads(outcome.result) == {"HOME": "/", "LANG": "C.UTF-8", "PATH": "/", "PWD": "/"}
