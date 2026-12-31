@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import ast
 import builtins
+import importlib
 import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Set
 from dataclasses import dataclass, field
+from functools import cache
 
 from wasm_pyshake.simplify import (
     FUNCTIONS,
@@ -271,6 +273,23 @@ def imports_for_effect(module: Module, source: str) -> list[ast.stmt]:
     ]
 
 
+@cache
+def c_members(c_modules: Set[str]) -> set[str]:
+    """Names of the members of all types that are written in C.
+
+    Without a method that replaces such a member, a lookup would not fail, but find
+    the member of the C type. Nothing would tell that the method was left out.
+    """
+    names = set()
+    for module in ["builtins", *sorted(c_modules)]:
+        try:
+            values = vars(importlib.import_module(module)).values()
+        except ImportError:
+            continue
+        names.update(*(dir(value) for value in values if isinstance(value, type)))
+    return names
+
+
 def is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
@@ -424,6 +443,7 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 class Shaker:
     def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named):
         self.modules = Modules(sources, packages, c_modules, options, ran, lines, named)
+        self.c_members = c_members(frozenset(c_modules))
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -717,7 +737,8 @@ class Shaker:
         inner = dict.fromkeys(own) | local
         for item in node.body:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
-                if is_dunder(item.name) or item.name in self.attributes or local:
+                replaces = node.bases and item.name in self.c_members
+                if is_dunder(item.name) or item.name in self.attributes or replaces or local:
                     self._keep_inside(item, module, inner)
                 else:
                     self.waiting[item.name].append((item, module, inner))

@@ -279,6 +279,9 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
     PyConfig_SetString(&config, &config.exec_prefix, L"/");
     PyConfig_SetString(&config, &config.base_prefix, L"/");
     PyConfig_SetString(&config, &config.base_exec_prefix, L"/");
+    PyConfig_SetString(&config, &config.platlibdir, L"lib");
+    PyConfig_SetString(&config, &config.executable, L"/python");
+    PyConfig_SetString(&config, &config.base_executable, L"/python");
     if (!check(Py_InitializeFromConfig(&config))) {
         return ERROR;
     }

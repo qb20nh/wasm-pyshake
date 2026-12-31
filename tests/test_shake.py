@@ -691,3 +691,19 @@ def test_functions_that_a_module_touches_while_it_loads_stay_functions():
     assert "four, = __stand_ins__(1)" in code
     for name in ("one", "two", "three", "five"):
         assert f"def {name}(" in code
+
+
+def test_a_method_that_replaces_one_of_a_c_type_stays():
+    assert_same("""
+        import datetime
+        class Zone(datetime.tzinfo):
+            def utcoffset(self, time): return datetime.timedelta(hours=x)
+        class Names(dict):
+            def items(self): return [("a", 1)]
+            def unused(self): return 1
+        x = 2
+        method = "it" + "ems"
+        def run(x):
+            time = datetime.datetime(2025, 1, 1, tzinfo=Zone())
+            return str(time - datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)), getattr(Names(), method)()
+    """, 1)
