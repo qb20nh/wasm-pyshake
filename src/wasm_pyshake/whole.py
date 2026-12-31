@@ -1,0 +1,77 @@
+"""Build everything that a program could need: the start of every smaller build."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from wasm_pyshake.bundle import host_c_modules, pack, read_sources
+from wasm_pyshake.entry import Entry
+from wasm_pyshake.link import link
+from wasm_pyshake.recipes import Recipe, cpython
+from wasm_pyshake.shake import Shaken, shake
+from wasm_pyshake.toolchain import Toolchain
+
+# Takes the place of the modules that describe the inputs, which a build does
+# not have. Code at the top of a program's module may still build strategies.
+ANYTHING = """
+class Anything:
+    def __call__(self, *args, **kwargs): return self
+    __getattr__ = __getitem__ = __or__ = __ror__ = __call__
+anything = Anything()
+def __getattr__(name):
+    if name.startswith("__"): raise AttributeError(name)
+    return anything
+"""
+STAND_INS = {
+    "hypothesis": ANYTHING,
+    "hypothesis.strategies": ANYTHING,
+    "wasm_pyshake": "def entry(**strategies): return lambda function: function",
+}
+
+
+@dataclass
+class Whole:
+    """A finished build, and what it takes to make its Python code smaller."""
+
+    folder: Path
+    roots: list[tuple[str, str]]
+    sources: dict[str, str]
+    packages: set[str]
+    c_modules: dict[str, set[str] | None]
+    shaken: Shaken
+    absent: set[str]
+
+
+def build_whole(
+    toolchain: Toolchain, entry: Entry, paths: list[Path], recipes: list[Recipe], out: Path
+) -> Whole:
+    """Write ``whole.wasm``, ``runtime.mjs``, ``app.bin`` and ``full.bin`` to ``out``."""
+    out.mkdir(parents=True, exist_ok=True)
+    folders = [cpython.source(toolchain) / "Lib", *(recipe.python(toolchain) for recipe in recipes)]
+    sources, packages = read_sources([*folders, *paths])
+    roots = [(entry.module, entry.name)]
+    interpreter = cpython.build(toolchain)
+    names = host_c_modules()
+    c_modules: dict[str, set[str] | None] = {
+        name: names.get(name) for name in cpython.modules(interpreter)
+    }
+    for recipe in recipes:
+        c_modules |= dict.fromkeys(recipe.modules)
+    shaken = shake(roots, sources, packages, c_modules)
+    (out / "app.bin").write_bytes(pack(shaken.modules, shaken.packages))
+    (out / "full.bin").write_bytes(pack_all(sources, packages))
+    absent = link(toolchain, interpreter, recipes, roots[0], shaken.c_modules, out)
+    return Whole(out, roots, sources, packages, c_modules, shaken, absent)
+
+
+def pack_all(sources: dict[str, str], packages: set[str]) -> bytes:
+    trees = {}
+    for name, text in (sources | STAND_INS).items():
+        try:
+            trees[name] = ast.parse(text)
+        except SyntaxError:
+            print(f"Leaving out {name}, which is not valid Python", file=sys.stderr)
+    return pack(trees, packages | {"hypothesis"})

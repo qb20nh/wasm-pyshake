@@ -1,0 +1,48 @@
+"""How to build each C library for WebAssembly.
+
+A recipe has what a build needs, and nothing about what a program uses.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from wasm_pyshake.toolchain import Toolchain
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """A Python package with C code.
+
+    Args:
+        modules: the name of the C function that starts each module, by module
+        python: the folder with the package's Python code
+        compile: makes the archives to link, given the folders of CPython's headers
+    """
+
+    name: str
+    modules: dict[str, str]
+    python: Callable[[Toolchain], Path]
+    compile: Callable[[Toolchain, list[Path]], list[Path]] = field(compare=False)
+
+
+def replace_body(text: str, function: str, body: str) -> str:
+    """Give a C function another body."""
+    # Clinic can leave a comment before the body.
+    pattern = rf"^[ ]*(?:\w[\w \t*()]*[ *])?{function}\([^;{{}}]*?\)\s*(?:/\*[^/]*\*/\s*)?\{{"
+    matches = list(re.finditer(pattern, text, re.MULTILINE))
+    if len(matches) != 1:
+        sys.exit(f"Expected one C function {function}, found {len(matches)}")
+    (match,) = matches
+    end = text.index("\n}", match.end())
+    return f"{text[: match.end()]}\n    {body}{text[end:]}"
+
+
+def replace_once(text: str, old: str, new: str) -> str:
+    if text.count(old) != 1:
+        sys.exit(f"Expected this C code once, found it {text.count(old)} times: {old!r}")
+    return text.replace(old, new)

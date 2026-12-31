@@ -62,14 +62,15 @@ def shake(
     roots: list[tuple[str, str]],
     sources: dict[str, str],
     packages: set[str],
-    c_modules: dict[str, set[str]],
+    c_modules: dict[str, set[str] | None],
 ) -> Shaken:
     """Keep what ``roots``, pairs of a module and a name, need.
 
     Args:
         sources: Python source by module name
         packages: names of the modules that are packages
-        c_modules: names defined by each module built into the interpreter
+        c_modules: names defined by each module built into the interpreter,
+            or None if they are not known
     """
     options = Options()
     while True:
@@ -197,6 +198,8 @@ def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources)
                 if node.module not in c_modules:
                     return None
                 present = c_modules[node.module]
+                if present is None:
+                    return None  # What is in it is not known.
                 if any(alias.name != "*" and alias.name not in present for alias in node.names):
                     return False
             else:
@@ -227,7 +230,7 @@ def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources)
                 continue
         elif isinstance(item, ast.ImportFrom) and item.module in c_modules:
             for alias in item.names:
-                names = c_modules[item.module] if alias.name == "*" else {alias.asname or alias.name}
+                names = c_modules[item.module] or set() if alias.name == "*" else {alias.asname or alias.name}
                 replaced |= names
                 used_since -= names
         used_since |= names_used_at_import(item)
