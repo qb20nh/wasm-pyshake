@@ -95,6 +95,9 @@ const store = files && fileStore(
   async (path) => new Uint8Array(readFileSync(known[path].from)),
 );
 
+// To start again for each file would take long.
+await store?.preload(Object.keys(known));
+
 /** Run a call again until it does not have to wait. */
 const callAndWait = async (data) => {
   const session = await combine([store?.(), python && webpSession(encoder)]);
@@ -172,7 +175,7 @@ if (functions) {
   keepFunctions();
   writeFileSync(functions, [...ran].join("\n"));
 }
-if (opened) writeFileSync(opened, JSON.stringify([...(store?.loaded.keys() ?? [])]));
+if (opened) writeFileSync(opened, JSON.stringify([...(store?.opened ?? [])]));
 if (used) writeFileSync(used, total ?? "");
 if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

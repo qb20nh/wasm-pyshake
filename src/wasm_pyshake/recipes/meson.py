@@ -22,6 +22,8 @@ tool, flags, include = {tool!r}, {flags!r}, {include!r}
 arguments = [a for a in sys.argv[1:] if not (a.startswith(("-I", "-isystem")) and "/include/python3." in a)]
 # There are no threads, and what they need is not supported.
 arguments = [a for a in arguments if a != "-pthread"]
+# These are for the Python that runs Meson. The sizes of types are other ones here.
+arguments = [a for a in arguments if not a.endswith("site-packages/numpy/_core/include")]
 if "-shared" in arguments:
     target = arguments[arguments.index("-o") + 1]
     parts = [os.path.abspath(a) for a in arguments if a.endswith((".o", ".a")) and a != target]
@@ -42,7 +44,7 @@ def build(
     script: Path | None = None,
     tools: tuple[str, ...] = (),
 ) -> Path:
-    """A folder with ``lib.a``, and in ``python`` the Python files that Meson made.
+    """A folder with ``lib.a``, and in ``python`` and ``include`` the files that Meson made.
 
     Args:
         options: for ``meson setup``
@@ -99,9 +101,9 @@ longdouble_format = 'IEEE_QUAD_LE'
         toolchain.run(found["ninja"], "-C", work, *sorted(targets), log=f"{name}-build", PATH=path)
         parts = {part: None for target in sorted(targets) for part in (work / target).read_text().split("\n")}
         archive(toolchain, name, list(map(Path, parts)), folder / "lib.a")
-        for file in work.rglob("*.py"):
+        for file in [*work.rglob("*.py"), *work.rglob("*.h")]:
             if not any(part.startswith("meson-") for part in file.parts):
-                target = folder / "python" / file.relative_to(work)
+                target = folder / ("python" if file.suffix == ".py" else "include") / file.relative_to(work)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(file, target)
         shutil.rmtree(work)

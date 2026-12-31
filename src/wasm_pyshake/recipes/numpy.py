@@ -24,9 +24,28 @@ MODULES = """
 
 
 def compile_numpy(toolchain: Toolchain, include: list[Path]) -> list[Path]:
+    return [build(toolchain, include) / "lib.a"]
+
+
+def headers(toolchain: Toolchain, include: list[Path]) -> Path:
+    """The folder with the headers for packages that use NumPy from C."""
+    original = toolchain.fetch(*NUMPY) / "numpy" / "_core" / "include"
+    made = build(toolchain, include) / "include" / "numpy" / "_core"
+
+    names = ["_numpyconfig.h", "__multiarray_api.h", "__ufunc_api.h", "_public_dtype_api_table.h"]
+
+    def copy(folder: Path) -> None:
+        shutil.copytree(original, folder, dirs_exist_ok=True)
+        for name in names:
+            shutil.copyfile(made / name, folder / "numpy" / name)
+
+    return toolchain.cached("numpy-headers", [str(made), *names], copy)
+
+
+def build(toolchain: Toolchain, include: list[Path]) -> Path:
     source = toolchain.fetch(*NUMPY)
     script = source / "vendored-meson" / "meson" / "meson.py"
-    return [meson.build(toolchain, "numpy", source, include, OPTIONS, ("tests", "_simd"), script) / "lib.a"]
+    return meson.build(toolchain, "numpy", source, include, OPTIONS, ("tests", "_simd"), script)
 
 
 def python_source(toolchain: Toolchain) -> Path:

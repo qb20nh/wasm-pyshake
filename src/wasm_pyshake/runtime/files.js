@@ -38,6 +38,7 @@ export function plainPath(path) {
 export function fileStore(sizes, load) {
   const folders = foldersOf(sizes);
   const loaded = new Map();
+  const opened = new Set();
   const get = async (path) => {
     const bytes = await load(path);
     if (bytes.length !== sizes[path]) throw new Error(`${path} has ${bytes.length} bytes instead of ${sizes[path]}`);
@@ -61,6 +62,7 @@ export function fileStore(sizes, load) {
         },
         file_take(path, target) {
           const name = text(path);
+          opened.add(name);
           if (!loaded.has(name)) throw new Waiting(get(name));
           new Uint8Array(memory()).set(loaded.get(name), target);
         },
@@ -78,7 +80,8 @@ export function fileStore(sizes, load) {
   };
   /** Get these at once, instead of when a call needs them. */
   session.preload = (paths) => Promise.all(paths.map(get));
-  session.loaded = loaded;
+  /** What the program looked into so far. */
+  session.opened = opened;
   return session;
 }
 
