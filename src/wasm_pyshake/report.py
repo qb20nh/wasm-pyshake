@@ -7,15 +7,16 @@ import gzip
 import json
 from pathlib import Path
 
+from wasm_pyshake.audit import Audit
 from wasm_pyshake.build import Result
 
 # What a browser loads first, and what it loads when code is missing.
-FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "marshal.js"]
+FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "exact.js", "marshal.js"]
 FALLBACK = ["full.wasm", "full.bin"]
 
 
 def write_report(
-    folder: Path, result: Result, reflection: list[str], absent: set[str], modules: int
+    folder: Path, result: Result, reflection: list[str], absent: set[str], modules: int, audit: Audit
 ) -> str:
     """Write report.json and report.txt, and return the text."""
     sizes = {
@@ -30,6 +31,7 @@ def write_report(
         "first_download": first,
         "fallback_download": fallback,
         "python_modules": modules,
+        "audit": dataclasses.asdict(audit),
         **dataclasses.asdict(result),
         "bound": result.bound,
         "reflection": reflection,
@@ -42,7 +44,7 @@ def write_report(
     lines += [f"  {'First download':14}{first:>12,}"]
     if fallback:
         lines += [f"  {'If more needed':14}{fallback:>12,}"]
-    lines += [""]
+    lines += ["", f"Of runtime.wasm, {audit}.", ""]
     if result.complete is not None:
         lines += [f"All {result.complete:,} possible inputs were run and gave the right result."]
         lines += ["None of them needs code that was left out."]

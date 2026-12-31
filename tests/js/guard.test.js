@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { guard, readData } from "../../src/wasm_pyshake/guard.js";
+import { guard, READ, readData, WRITTEN } from "../../src/wasm_pyshake/guard.js";
 import { dataNotes, prepareData } from "../../src/wasm_pyshake/runtime/exact.js";
 import { trace } from "../../src/wasm_pyshake/trace.js";
 import { assemble, skip } from "./assemble.js";
 
 const TEXT = "abcdefghijklmnopqrstuvwx";
-const make = (body) => assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "${TEXT}")
+const make = (body) => assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "${TEXT}") (data (i32.const 60) "\\00\\04")
   (func (export "f") (param $x i32) (result i32) ${body}))`);
 const start = (bytes) => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
 
+const BREAK = 60; // where the program has the address after its data
+
 /** The exact file for these inputs, and a function that runs it. */
-const exact = (wasm, inputs, end = 60) => {
-  const traced = start(trace(wasm, end));
+const exact = (wasm, inputs) => {
+  const traced = start(trace(wasm, 64));
   for (const x of inputs) traced.f(x);
-  const file = guard(wasm, new Uint8Array(traced.used.buffer).slice(0, end), 1024);
+  const notes = new Uint8Array(traced.used.buffer).slice(0, 64).map((note) => [0, WRITTEN, READ][note]);
+  notes.fill(READ, BREAK);
+  const file = guard(wasm, notes, BREAK);
   const run = (x) => {
     const module = new WebAssembly.Module(file);
     const { memory, f } = new WebAssembly.Instance(module, {}).exports;
@@ -38,14 +42,14 @@ for (const [name, load, size] of [
     const { file, run } = exact(wasm, [20]);
     assert.equal(run(20), start(wasm).f(20));
     for (let x = 16; x < 40 - size; x++) if (x !== 20) stops(() => run(x)); // Even if they overlap.
-    assert.equal(readData(file).filter((value) => value).length, size);
+    assert.equal(readData(file).subarray(0, BREAK).filter((value) => value).length, size);
   });
 }
 
 test("the file has no byte that was not read", { skip }, () => {
   const { file } = exact(make("(i32.load8_u offset=2 (local.get $x))"), [16, 21]);
   const data = readData(file);
-  assert.deepEqual([...data.keys()].filter((i) => data[i]), [18, 23]);
+  assert.deepEqual([...data.keys()].filter((i) => i < BREAK && data[i]), [18, 23]);
 });
 
 test("zeros that were read are told from bytes that are missing", { skip }, () => {
@@ -72,4 +76,22 @@ test("copies check what they copy", { skip }, () => {
 test("memory past the data is not checked", { skip }, () => {
   const { run } = exact(make("(i32.store (i32.const 3000) (local.get $x)) (i32.load (i32.const 3000))"), []);
   assert.equal(run(5), 5);
+});
+
+test("a small address with the offset of a table is checked", { skip }, () => {
+  const { run } = exact(make("(i32.load8_u offset=20 (local.get $x))"), [1]);
+  assert.equal(run(1), "f".charCodeAt(0));
+  stops(() => run(2));
+});
+
+test("a negative index from an address after the data is checked", { skip }, () => {
+  const { run } = exact(make("(i32.load8_u (i32.add (i32.const 100) (local.get $x)))"), [-80]);
+  assert.equal(run(-80), "e".charCodeAt(0));
+  stops(() => run(-81));
+});
+
+test("data that some call writes before it reads it is missing for the others", { skip }, () => {
+  const wasm = make(`(if (local.get $x) (then (i32.store8 (i32.const 20) (local.get $x)))) (i32.load8_u (i32.const 20))`);
+  const { run } = exact(wasm, [7]);
+  stops(() => run(0));
 });

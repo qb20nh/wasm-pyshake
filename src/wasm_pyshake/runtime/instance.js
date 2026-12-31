@@ -1,4 +1,5 @@
 // One running interpreter.
+import { dataNotes, prepareData } from "./exact.js";
 
 const TEXT = 1;
 const ERROR = 2;
@@ -48,6 +49,8 @@ export async function startInstance(createModule, wasm, app, record = false) {
       instantiateWasm(imports, done) {
         WebAssembly.instantiate(wasm, imports).then((instance) => {
           exports = instance.exports;
+          const notes = dataNotes(wasm);
+          if (notes) prepareData(Object.values(exports).find((item) => item instanceof WebAssembly.Memory), notes);
           done(instance);
         }, reject);
         return {};

@@ -157,10 +157,12 @@ export function mapSections(wasm, edit) {
 }
 
 /**
- * Visits every place in every function. ``visit(place, function)`` returns bytes
- * to put there, null, or DEAD if nothing after it in the block can run.
+ * Visits every place in every function. ``visit(place, function, empty)`` returns
+ * bytes to put there, null, or DEAD if nothing after it in the block can run. A place
+ * is empty if its block ends there, or only stops the program.
  */
 const DEAD = Symbol();
+const CLOSING = new Set([0x05, 0x07, 0x0b, 0x18, 0x19]); // else, catch, end, delegate, catch_all
 function mapPlaces(code, visit, numbers = null) {
   const reader = new Reader(code);
   reader.numbers = numbers;
@@ -180,7 +182,9 @@ function mapPlaces(code, visit, numbers = null) {
       from = reader.position;
     };
     const arrive = () => {
-      const action = visit(place++, index);
+      const next = code[reader.position];
+      const empty = CLOSING.has(next) || (next === 0 && CLOSING.has(code[reader.position + 1]));
+      const action = visit(place++, index, empty);
       if (dead >= 0 || !action) return;
       flush();
       if (action === DEAD) {
@@ -297,6 +301,15 @@ export function owners(wasm) {
   return result;
 }
 
+/** For each place, whether there is code. */
+export function filled(wasm) {
+  const result = [];
+  mapSections(wasm, (id, body) => {
+    if (id === CODE) mapPlaces(body, (_place, _index, empty) => void result.push(empty ? 0 : 1));
+  });
+  return result;
+}
+
 /** Marks go to a second memory, named ``cov``, so the program does not notice. */
 export function instrument(wasm) {
   const pages = Math.ceil(owners(wasm).length / PAGE) || 1;
@@ -323,7 +336,7 @@ export function instrument(wasm) {
 
 export function strip(wasm, marks) {
   return mapSections(wasm, (id, body) =>
-    id === CODE ? mapPlaces(body, (place) => (marks[place] ? null : DEAD)).code : body,
+    id === CODE ? mapPlaces(body, (place, _, empty) => (marks[place] || empty ? null : DEAD)).code : body,
   );
 }
 
@@ -341,6 +354,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (mode === "instrument") writeFileSync(rest[0], instrument(wasm));
   else if (mode === "strip") writeFileSync(rest[1], strip(wasm, readFileSync(rest[0])));
   else if (mode === "owners") writeFileSync(rest[0], JSON.stringify(owners(wasm)));
+  else if (mode === "filled") writeFileSync(rest[0], JSON.stringify(filled(wasm)));
   else if (mode === "constants") writeFileSync(rest[0], JSON.stringify(constants(wasm)));
   else throw new Error(`Unknown mode ${mode}`);
 }

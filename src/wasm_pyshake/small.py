@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
 
 from wasm_pyshake import blocks
+from wasm_pyshake.audit import Audit, audit, marks, notes
 from wasm_pyshake.bundle import pack
 from wasm_pyshake.data import Layout, strip_data, without_notes
 from wasm_pyshake.prove import prove
 from wasm_pyshake.shake import Function, Line, Shaken, shake
 from wasm_pyshake.toolchain import Toolchain
-from wasm_pyshake.verify import NEVER, Outcome, run
+from wasm_pyshake.verify import NEVER, Outcome, run, show
 from wasm_pyshake.wasm import function_names, imported_functions
 from wasm_pyshake.whole import Whole
 
@@ -25,6 +27,8 @@ FEATURES = """
 OPTIMISE = ["--mvp-features", *(f"--enable-{name}" for name in FEATURES), "-g"]
 # Functions of main.c that must be able to report what is missing.
 REPORTERS = {"pyshake_stop", "pyshake_left_out"}
+# How often to look for more unused code, which each optimisation can uncover.
+PASSES = 4
 FULL = ("full.wasm", "full.bin")
 SMALL = ("runtime.wasm", "app.bin")
 
@@ -38,6 +42,7 @@ class SmallBuild:
         self.folder = whole.folder
         self.inputs: list[dict] = []
         self.new: list[dict] = []
+        self.outcomes: list[Outcome] = []
         self.functions: set[Function] = set()
         self.lines: set[Line] = set()
         # Names that the program puts together, and names that nothing has.
@@ -59,9 +64,8 @@ class SmallBuild:
 
     @cached_property
     def marking(self) -> str:
-        if not (self.folder / "marking.wasm").exists():
-            blocks.instrument(self.folder / "whole.wasm", self.folder / "marking.wasm")
-        return "marking.wasm"
+        blocks.instrument(self.folder / "whole.wasm", self.folder / "marks.wasm")
+        return "marks.wasm"
 
     def add(self, inputs: Iterable[dict]) -> None:
         """Inputs whose code must be in the small build."""
@@ -135,7 +139,8 @@ class SmallBuild:
             waiting = [i for i in waiting if outcomes[i].missing]
         else:
             raise SystemExit(f"The program needs other names every time it runs: {outcomes[waiting[0]].missing}")
-        return [outcomes[i] for i in range(start, len(self.inputs))]
+        self.outcomes += [outcomes[i] for i in range(start, len(self.inputs))]
+        return self.outcomes[start:]
 
     def _find_functions(self) -> None:
         """Note the Python functions that run, and the names that the program makes up."""
@@ -163,25 +168,66 @@ class SmallBuild:
             self.first = self.first or first
         return dict(zip(numbers, found.outcomes, strict=True))
 
-    def write(self, insurance: int = 10, mode: str = "safe") -> None:
-        """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode."""
+    def write(self, insurance: int = 10, mode: str = "safe", exact: bool = False) -> None:
+        """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode.
+
+        Args:
+            insurance: how much code that did not run to keep
+            mode: ``safe`` or ``strip``
+            exact: keep no code that did not run, and no data that was not read
+        """
         early = bytes(call < len(self.inputs) / 2 for call in self.first)
-        marks = bytes(call != NEVER for call in self.first)
+        ran = bytes(call != NEVER for call in self.first)
         folder = self.folder
         # The marks of the measuring build have room for more blocks than there are.
-        marks = blocks.insure(self.owners, early, marks, insurance, self.reporters)
-        blocks.strip(folder / "whole.wasm", marks, folder / "stripped.wasm")
-        prove(self.toolchain, folder / "whole.wasm", folder / "stripped.wasm")
+        if not exact:
+            ran = blocks.insure(self.owners, early, ran, insurance, self.reporters)
+        self._strip("whole.wasm", ran)
         self._optimise("stripped.wasm", "optimised.wasm", "-Oz")
         numbers = blocks.constants(folder / "optimised.wasm")
         optimised = (folder / "optimised.wasm").read_bytes()
         (folder / "runtime.wasm").write_bytes(strip_data(optimised, self.layout, numbers))
+        if exact:
+            self._remove_unused()
         if mode == "strip":
             self._shake(self.functions, named=True)
             (folder / "names.json").write_text(json.dumps(function_names(optimised)))
         else:
             self._optimise("whole.wasm", "full.wasm")
             (folder / "full.wasm").write_bytes(without_notes((folder / "full.wasm").read_bytes()))
+
+    def _strip(self, source: str, ran: bytes) -> None:
+        """Write stripped.wasm, with only the blocks that ran."""
+        source, target = self.folder / source, self.folder / "stripped.wasm"
+        blocks.strip(source, ran, target)
+        prove(self.toolchain, source, target)
+
+    def _remove_unused(self) -> None:
+        """Leave out of runtime.wasm all code that did not run, and all data that was not read."""
+        folder, runtime = self.folder, self.folder / "runtime.wasm"
+        for number in range(PASSES):
+            ran, found = marks(folder, "runtime.wasm", "app.bin", self.inputs)
+            self._expect_same(found.outcomes)
+            self._strip("runtime.wasm", ran)
+            # The optimiser moves and joins blocks, so the last pass goes without it.
+            if number == PASSES - 1:
+                (folder / "stripped.wasm").replace(runtime)
+            else:
+                self._optimise("stripped.wasm", "runtime.wasm", "-Oz")
+        used, found = notes(folder, "runtime.wasm", "app.bin", self.inputs)
+        self._expect_same(found.outcomes)
+        (folder / "used").write_bytes(used)
+        guard = blocks.SCRIPT.with_name("guard.js")
+        subprocess.run(["node", guard, runtime, runtime, folder / "used", str(self.layout.find("sbrk_val"))], check=True)
+
+    def _expect_same(self, outcomes: list[Outcome]) -> None:
+        for before, now in zip(self.outcomes, outcomes, strict=True):
+            if now.missing or now != before:
+                raise SystemExit(f"Leaving out code changed a result: {show(before)} became {show(now)}")
+
+    def audit(self) -> Audit:
+        """What the finished file has that no measured input used."""
+        return audit(self.folder, *SMALL, self.inputs)
 
     def run(self, inputs: list[dict], full: bool) -> list[Outcome]:
         return run(self.folder, SMALL, inputs, full=FULL if full else None).outcomes

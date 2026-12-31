@@ -8,26 +8,26 @@ export function dataNotes(module) {
 }
 
 /** Call this after the file is loaded, and before any of its code runs. */
-export function prepareData(memory, { end, shadow, key, alsoKey, zero }) {
-  const missing = shadow + end - memory.buffer.byteLength;
+export function prepareData(memory, { start, end, size, shift, key, alsoKey, zero }) {
+  const missing = start + shift + size - memory.buffer.byteLength;
   if (missing > 0) memory.grow(Math.ceil(missing / 65536));
   const bytes = new Uint8Array(memory.buffer);
   const visit = (ranges, change) => {
     let position = 0;
     for (let i = 0; i < ranges.length; i += 2) {
-      const start = position + ranges[i];
-      position = start + ranges[i + 1];
-      change(start, position);
+      const from = position + ranges[i];
+      position = from + ranges[i + 1];
+      change(from, position);
     }
   };
-  for (let i = 0; i < end; i++) {
+  for (let i = start; i < end; i++) {
     if (bytes[i]) bytes[i] ^= key;
-    else bytes[shadow + i] = 1;
+    else bytes[i + shift] = 1;
   }
-  visit(alsoKey, (start, stop) => {
-    bytes.fill(key, start, stop);
-    bytes.fill(0, shadow + start, shadow + stop);
+  visit(alsoKey, (from, to) => {
+    bytes.fill(key, from, to);
+    bytes.fill(0, from + shift, to + shift);
   });
-  // These are written before they are read, and are zero until then.
-  visit(zero, (start, stop) => bytes.fill(0, shadow + start, shadow + stop));
+  // These are written before they are read.
+  visit(zero, (from, to) => bytes.fill(0, from + shift, to + shift));
 }

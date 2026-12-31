@@ -7,7 +7,9 @@
 //   inputs     a file with the length (4 bytes) and the marshalled arguments of each call
 //   outputs    gets one line of JSON for each call
 //   cover      gets the first call (4 bytes) that ran each block, for an instrumented file
-//   used       gets a byte for each byte of data, for a file that trace.js changed
+//   used       gets a byte for each byte of data, for a file that trace.js changed:
+//              0 if no call used it, 1 if it is written before the first call, 2 if some
+//              call wrote it before reading it, and 3 if the program read it
 //   functions  gets the Python functions that ran
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -54,9 +56,15 @@ const startNotes = () => {
   atStart ??= notes.slice();
   for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
 };
-const total = [];
+let total;
 const keepNotes = () => {
-  new Uint8Array(instance.exports.used.buffer).forEach((note, i) => (total[i] = Math.max(total[i] ?? 0, note)));
+  const notes = new Uint8Array(instance.exports.used.buffer);
+  total ??= new Uint8Array(notes.length);
+  for (let i = 0; i < notes.length; i++) {
+    if (!notes[i]) continue;
+    const note = notes[i] === READ ? 3 : atStart[i] ? 1 : 2;
+    if (note > total[i]) total[i] = note;
+  }
 };
 
 const call = async (data) => {
@@ -106,6 +114,6 @@ if (functions) {
   keepFunctions();
   writeFileSync(functions, [...ran].join("\n"));
 }
-if (used) writeFileSync(used, Uint8Array.from(total));
+if (used) writeFileSync(used, total ?? "");
 if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

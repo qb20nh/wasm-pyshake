@@ -9,7 +9,7 @@ import json
 import shutil
 from pathlib import Path
 
-from wasm_pyshake.blocks import constants, instrument
+from wasm_pyshake.blocks import constants
 from wasm_pyshake.recipes import Recipe, cpython
 from wasm_pyshake.toolchain import COMMON, Toolchain
 
@@ -34,9 +34,8 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
     """The folder with ``whole.wasm``, ``runtime.mjs`` and what goes with them.
 
     It has every C module that there is, because code that no measurement ran can
-    need any of them. ``marking.wasm`` also marks the blocks of code that run,
-    ``whole.map`` tells where the data is, and ``plain.json`` has the numbers in the
-    code that are certainly not addresses.
+    need any of them. ``whole.map`` tells where the data is, and ``plain.json`` has
+    the numbers in the code that are certainly not addresses.
     """
     include = cpython.includes(interpreter)
     modules = cpython.modules(interpreter)
@@ -81,7 +80,6 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         ]
         (folder / "plain.json").write_text(json.dumps(plain))
         shutil.rmtree(folder / "moved")
-        instrument(folder / "whole.wasm", folder / "marking.wasm")
 
     # The folders of the archives are named after what is in them.
     key = [*flags, f"{STACK} {MOVE}", table, (RUNTIME / "main.c").read_bytes(), *map(str, archives)]

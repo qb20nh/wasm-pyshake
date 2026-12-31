@@ -39,6 +39,11 @@ def owners(wasm: Path) -> list[int]:
     return _numbers("owners", wasm)
 
 
+def filled(wasm: Path) -> list[int]:
+    """For each block, whether it has code, and does not only stop the program."""
+    return _numbers("filled", wasm)
+
+
 def constants(wasm: Path) -> list[int]:
     return _numbers("constants", wasm)
 

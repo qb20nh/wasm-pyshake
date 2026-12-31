@@ -1,0 +1,80 @@
+"""Look for code and data in a finished file that no call uses."""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from wasm_pyshake import blocks
+from wasm_pyshake.verify import NEVER, Measured, run
+from wasm_pyshake.wasm import DATA, read_memory, sections
+
+# The note of a byte that the program read, see runtime/node.js.
+READ = 3
+
+
+@dataclass(frozen=True)
+class Audit:
+    """
+    Args:
+        blocks: how many blocks of code there are, without those that only stop the program
+        unused_blocks: how many of them no call ran
+        data: how many bytes of data there are, without zeros
+        unused_data: how many of them no call read
+        missing: how many calls needed the full build
+    """
+
+    blocks: int
+    unused_blocks: int
+    data: int
+    unused_data: int
+    missing: int
+
+    def __str__(self) -> str:
+        return (
+            f"{self.unused_blocks:,} of {self.blocks:,} blocks of code never ran, and "
+            f"{self.unused_data:,} of {self.data:,} bytes of data were never read"
+        )
+
+
+def memory(wasm: bytes) -> bytes:
+    """The data of a file, from address zero."""
+    return bytes(next((read_memory(body) for number, body in sections(wasm) if number == DATA), b""))
+
+
+def _measure(folder: Path, name: str, app: str, inputs: list[dict], **what: bool) -> Measured:
+    found = run(folder, (name, app), inputs, **what)
+    (folder / name).unlink()
+    return found
+
+
+def marks(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, Measured]:
+    """For each block, whether a call ran it."""
+    name = f"marking-{wasm}"
+    blocks.instrument(folder / wasm, folder / name)
+    found = _measure(folder, name, app, inputs, cover=True)
+    return bytes(call != NEVER for call in found.first), found
+
+
+def notes(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, Measured]:
+    """For each byte of data, what the calls did with it, see runtime/node.js."""
+    name = f"tracing-{wasm}"
+    end = len(memory((folder / wasm).read_bytes()))
+    subprocess.run(["node", blocks.SCRIPT.with_name("trace.js"), folder / wasm, folder / name, str(end)], check=True)
+    found = _measure(folder, name, app, inputs, used=True)
+    return found.used[:end], found
+
+
+def audit(folder: Path, wasm: str, app: str, inputs: list[dict]) -> Audit:
+    filled = blocks.filled(folder / wasm)
+    ran, found = marks(folder, wasm, app, inputs)
+    used, _ = notes(folder, wasm, app, inputs)
+    data = memory((folder / wasm).read_bytes())
+    return Audit(
+        blocks=sum(filled),
+        unused_blocks=sum(1 for full, mark in zip(filled, ran) if full and not mark),
+        data=sum(1 for value in data if value),
+        unused_data=sum(1 for value, note in zip(data, used, strict=True) if value and note != READ),
+        missing=sum(outcome.missing is not None for outcome in found.outcomes),
+    )

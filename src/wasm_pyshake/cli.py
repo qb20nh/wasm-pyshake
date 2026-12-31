@@ -38,6 +38,7 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--rounds", type=int, default=5, help="how often to build again for inputs that needed more code")
     build.add_argument("--exhaustive-limit", type=int, default=10_000, help="use every possible input if there are at most this many")
     build.add_argument("--insurance", type=int, default=10, help="keep functions whole that have at most this many unused blocks")
+    build.add_argument("--exact", action="store_true", help="leave out all code that did not run, and all data that was not read. Smaller, but about half as fast, and more calls need the full build")
     build.add_argument("--corpus", type=Path, help="a folder with inputs to always use (default: corpus next to the program)")
     build.add_argument("--compare", metavar="MODULE:FUNCTION", help="takes two results, and tells if they are equal enough")
     default = os.environ.get("WASM_PYSHAKE_WORK", Path.home() / ".cache" / "wasm-pyshake")
@@ -69,6 +70,7 @@ def run_build(options: argparse.Namespace) -> None:
         limit=options.exhaustive_limit,
         mode=options.mode,
         insurance=options.insurance,
+        exact=options.exact,
         same=same,
         folders=[folder if isinstance(folder, Path) else folder[0] / folder[1] for folder in [*folders, *paths]],
     )
@@ -83,7 +85,7 @@ def run_build(options: argparse.Namespace) -> None:
             shutil.copyfile(source, out / name)
     shaken = small.shaken
     print()
-    print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules)), end="")
+    print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules), small.audit()), end="")
 
 
 def main() -> None:

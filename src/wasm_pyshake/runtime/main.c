@@ -321,5 +321,10 @@ EMSCRIPTEN_KEEPALIVE enum kind call(const char *data, Py_ssize_t size) {
     return BYTES;
 }
 
-EMSCRIPTEN_KEEPALIVE const char *result_data(void) { return PyBytes_AS_STRING(result); }
+/* A copy, because short strings are a part of the data of the program: exact builds
+ * notice when C code reads data that is missing, but not when JavaScript does. */
+EMSCRIPTEN_KEEPALIVE const char *result_data(void) {
+    Py_ssize_t size = PyBytes_GET_SIZE(result);
+    return memcpy(malloc(size + 1), PyBytes_AS_STRING(result), size);
+}
 EMSCRIPTEN_KEEPALIVE Py_ssize_t result_size(void) { return PyBytes_GET_SIZE(result); }

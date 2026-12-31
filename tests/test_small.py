@@ -218,3 +218,40 @@ def test_learning_an_input_makes_the_small_build_enough(toolchain, built, tmp_pa
     found = outcome(whole.folder, *(call(way, 2) for way in ways))
     assert [item.missing for item in found] == [None] * len(ways)
     assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True"]
+
+
+@pytest.fixture(scope="module")
+def exact(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("exact")
+    (folder / "paths_app.py").write_text(SOURCE)
+    (folder / "other_mod.py").write_text("VALUE = 5\n")
+    (folder / "shapes").mkdir()
+    (folder / "shapes" / "__init__.py").write_text("def unused(): return 'found'\n")
+    (folder / "shapes" / "circle.py").write_text("NAME = 'round'\n")
+    whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [folder], [], folder / "out")
+    small = SmallBuild(toolchain, whole)
+    small.add([call("plain", 1), call("c", 3), call("enum", 1), call("loops", 2)])
+    small.measure()
+    small.write(exact=True)
+    return small
+
+
+def test_an_exact_build_has_no_unused_code_and_data(exact):
+    found = exact.audit()
+    assert (found.unused_blocks, found.unused_data, found.missing) == (0, 0, 0)
+    assert found.blocks > 1000 and found.data > 1000
+
+
+def test_an_exact_build_gives_right_results_for_measured_inputs(exact):
+    entry = {}
+    exec(SOURCE.replace("from shapes import circle", ""), entry)
+    for kwargs, found in zip(exact.inputs, exact.run(exact.inputs, full=False), strict=True):
+        assert found.result == entry["run"](**kwargs)
+
+
+@pytest.mark.parametrize("way, x, result", [
+    ("upper", 1, "STRASSEx"), ("getattr", 2, "bb"), ("c", 1000, "5908.674175848678"), ("submodule", 0, "round"),
+])
+def test_an_exact_build_reruns_with_the_full_one_for_other_inputs(exact, way, x, result):
+    (found,) = exact.run([call(way, x)], full=True)
+    assert found.result == result

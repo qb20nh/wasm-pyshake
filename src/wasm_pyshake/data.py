@@ -97,6 +97,11 @@ class Layout:
     def targets(self) -> dict[int, set[str]]:
         return {address: {self.symbols[i].name for i in found} for address, found in self.code.items()}
 
+    def find(self, name: str) -> int:
+        """The address of the only piece of data with this name."""
+        (address,) = {symbol.start for symbol in self.symbols if symbol and symbol.name == name}
+        return address
+
     def around(self, address: int, slack: int = 0) -> set[int]:
         """Pieces that have this address, or start up to ``slack`` after it."""
         found = set()

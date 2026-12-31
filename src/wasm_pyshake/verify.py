@@ -75,7 +75,7 @@ class Measured:
     first: list[int]  # for each block, the first call that ran it
     functions: set[tuple[str, str, int]]
     lines: set[tuple[str, int]]
-    used: bytes  # for each byte of data, 2 if the program read it
+    used: bytes  # a note for each byte of data, see node.js
     names: set[str]  # that the program asked for, but that were left out
 
 
@@ -135,7 +135,7 @@ def run(
     names: set[str] = set()
     notes = b""
     for number, (own, marks, text, bytes_used) in enumerate(parts):
-        notes = bytes(map(max, notes, bytes_used)) if notes else bytes_used
+        notes = bytes(map(max, notes, bytes_used)) if notes and bytes_used else notes or bytes_used
         outcomes[number::jobs] = own
         # Turn the numbers of calls in this part into numbers in ``inputs``.
         mine = [

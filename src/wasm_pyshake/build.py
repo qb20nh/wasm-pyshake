@@ -32,7 +32,7 @@ SHRINK_SECONDS = 60
 class Small(Protocol):
     def add(self, inputs: list[dict]) -> None: ...
     def measure(self) -> list[Outcome]: ...
-    def write(self, insurance: int, mode: str) -> None: ...
+    def write(self, insurance: int, mode: str, exact: bool) -> None: ...
     def run(self, inputs: list[dict], full: bool) -> list[Outcome]: ...
     def run_whole(self, inputs: list[dict]) -> list[Outcome]: ...
 
@@ -47,6 +47,7 @@ class Settings:
         limit: up to how many possible inputs all of them are used
         mode: ``safe`` or ``strip``
         insurance: how much code that did not run to keep, see ``blocks.insure``
+        exact: keep nothing that no input used, and check every use of data
         same: tells whether two results are equal enough
     """
 
@@ -57,6 +58,7 @@ class Settings:
     limit: int = 10_000
     mode: str = "safe"
     insurance: int = 10
+    exact: bool = False
     same: Compare | None = None
     folders: list[Path] = field(default_factory=list)
 
@@ -87,7 +89,7 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
         say(f"The entry function has {len(everything):,} possible inputs: using all of them")
         small.add(everything)
         small.measure()
-        small.write(settings.insurance, settings.mode)
+        small.write(settings.insurance, settings.mode, settings.exact)
         check(entry, small, everything, settings)
         return Result(rounds=1, inputs=len(everything), complete=len(everything))
 
@@ -114,7 +116,7 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
                 if outcome.blocks:
                     explorer.keep(case)
             waiting = []
-        small.write(settings.insurance, settings.mode)
+        small.write(settings.insurance, settings.mode, settings.exact)
 
         found = explorer.explore(settings.seconds / 4)
         guided = [case.kwargs for case in [*found, *(explorer.vary() for _ in range(20))]]
