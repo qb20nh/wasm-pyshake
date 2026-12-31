@@ -14,14 +14,14 @@ from wasm_pyshake.build import Settings, improve
 from wasm_pyshake.entry import load_entry
 from wasm_pyshake.inputs import Sampler
 from wasm_pyshake.link import RUNTIME
-from wasm_pyshake.recipes import numpy, pillow
+from wasm_pyshake.recipes import Recipe, matplotlib, numpy, pillow
 from wasm_pyshake.report import FALLBACK, FIRST, write_report
 from wasm_pyshake.small import SmallBuild
 from wasm_pyshake.toolchain import Toolchain
 from wasm_pyshake.verify import Corpus, check_deterministic
 from wasm_pyshake.whole import build_whole, package_folder
 
-RECIPES = {recipe.name: recipe for recipe in [numpy.RECIPE, pillow.RECIPE]}
+RECIPES = {recipe.name: recipe for recipe in [numpy.RECIPE, pillow.RECIPE, *matplotlib.RECIPES]}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -48,6 +48,16 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def with_needs(names: list[str]) -> list[Recipe]:
+    """The recipes with these names, after all others that they need."""
+    found: dict[str, Recipe] = {}
+    for name in names:
+        if name in RECIPES:
+            found |= {recipe.name: recipe for recipe in with_needs(list(RECIPES[name].needs))}
+            found[name] = RECIPES[name]
+    return list(found.values())
+
+
 def run_build(options: argparse.Namespace) -> None:
     paths = [path.resolve() for path in options.path or [Path()]]
     entry = load_entry(options.entry, paths)
@@ -55,7 +65,7 @@ def run_build(options: argparse.Namespace) -> None:
     if options.compare:
         module, _, name = options.compare.partition(":")
         same = getattr(importlib.import_module(module), name)
-    recipes = [RECIPES[name] for name in options.package if name in RECIPES]
+    recipes = with_needs(options.package)
     folders = [package_folder(name) for name in options.package if name not in RECIPES]
 
     check_deterministic(options.entry, paths, Sampler(entry).varied(5))

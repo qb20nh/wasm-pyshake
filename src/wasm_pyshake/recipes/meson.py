@@ -20,6 +20,8 @@ COMPILER = '''#!{python}
 import os, sys
 tool, flags, include = {tool!r}, {flags!r}, {include!r}
 arguments = [a for a in sys.argv[1:] if not (a.startswith(("-I", "-isystem")) and "/include/python3." in a)]
+# There are no threads, and what they need is not supported.
+arguments = [a for a in arguments if a != "-pthread"]
 if "-shared" in arguments:
     target = arguments[arguments.index("-o") + 1]
     parts = [os.path.abspath(a) for a in arguments if a.endswith((".o", ".a")) and a != target]
@@ -38,6 +40,7 @@ def build(
     options: list[str],
     skip: tuple[str, ...] = (),
     script: Path | None = None,
+    tools: tuple[str, ...] = (),
 ) -> Path:
     """A folder with ``lib.a``, and in ``python`` the Python files that Meson made.
 
@@ -45,13 +48,14 @@ def build(
         options: for ``meson setup``
         skip: words in the names of extension modules that are not wanted
         script: the package's own version of Meson, if it has one
+        tools: other programs that the build runs, which come with this Python
     """
 
     def make(folder: Path) -> None:
-        tools = folder / "tools"
-        tools.mkdir()
+        own = folder / "tools"
+        own.mkdir()
         found = {}
-        for tool in ("meson", "ninja", "cython"):
+        for tool in ("meson", "ninja", "cython", *tools):
             path = shutil.which(tool, path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
             if not path:
                 sys.exit(f"Building {name} needs {tool}: install wasm-pyshake[{name}]")
@@ -60,15 +64,17 @@ def build(
             text = COMPILER.format(
                 python=sys.executable, tool=tool, flags=[*COMMON, *extra], include=[f"-I{path}" for path in include]
             )
-            (tools / tool).write_text(text)
-            (tools / tool).chmod(0o755)
+            (own / tool).write_text(text)
+            (own / tool).chmod(0o755)
+        others = "\n".join(f"{tool} = '{found[tool]}'" for tool in tools)
         (folder / "cross.ini").write_text(f"""
 [binaries]
-c = '{tools / "emcc"}'
-cpp = '{tools / "em++"}'
+c = '{own / "emcc"}'
+cpp = '{own / "em++"}'
 ar = 'emar'
 python = '{sys.executable}'
 cython = '{found["cython"]}'
+{others}
 [host_machine]
 system = 'emscripten'
 cpu_family = 'wasm32'
@@ -101,7 +107,7 @@ longdouble_format = 'IEEE_QUAD_LE'
         shutil.rmtree(work)
 
     # The name of the source folder has its version.
-    key = [source.name, COMPILER, *COMMON, *options, *skip, *map(str, include), Path(__file__).read_bytes()]
+    key = [source.name, COMPILER, *COMMON, *options, *skip, *tools, *map(str, include), Path(__file__).read_bytes()]
     return toolchain.cached(name, key, make)
 
 

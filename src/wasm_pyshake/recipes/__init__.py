@@ -23,6 +23,7 @@ class Recipe:
         python: the folder with the package's Python code
         compile: makes the archives to link, given the folders of CPython's headers
         link: more options for the linker
+        needs: other packages with recipes that it needs
     """
 
     name: str
@@ -30,6 +31,7 @@ class Recipe:
     python: Callable[[Toolchain], Path]
     compile: Callable[[Toolchain, list[Path]], list[Path]] = field(compare=False)
     link: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ()
 
 
 # Calls in which C code gives the name of a Python object, or of a module.
