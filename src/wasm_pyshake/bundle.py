@@ -32,7 +32,7 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
             paths = [*folder.glob(f"{only}.py"), *(folder / only).rglob("*.py")]
         for path in sorted(paths):
             parts = path.relative_to(folder).with_suffix("").parts
-            if parts[0] in IGNORED or not all(part.isidentifier() for part in parts):
+            if parts[0] in IGNORED or any("." in part for part in parts):
                 continue
             name = ".".join(parts).removesuffix(".__init__")
             try:

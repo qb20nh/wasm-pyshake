@@ -55,7 +55,7 @@ def test_pack_drops_line_tables_but_keeps_first_lines():
 
 
 def test_read_sources_names_modules_and_prefers_later_folders(tmp_path):
-    for path, text in {"one/a.py": "1", "one/p/__init__.py": "", "one/p/c.py": "2", "two/a.py": "3", "one/not-a-module.py": ""}.items():
+    for path, text in {"one/a.py": "1", "one/p/__init__.py": "", "one/p/c.py": "2", "two/a.py": "3", "one/not.a.module.py": ""}.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(text)
     sources, packages = read_sources([tmp_path / "one", tmp_path / "two"])
@@ -69,3 +69,11 @@ def test_read_sources_can_take_one_package_only(tmp_path):
         (tmp_path / name).write_text("")
     assert set(read_sources([(tmp_path, "wanted")])[0]) == {"wanted", "wanted.a"}
     assert set(read_sources([(tmp_path, "single")])[0]) == {"single"}
+
+
+def test_modules_can_have_names_that_only_import_module_accepts(tmp_path):
+    (tmp_path / "data").mkdir()
+    for name in ("__init__", "unicode17-0-0"):
+        (tmp_path / "data" / f"{name}.py").write_text("")
+    sources, packages = read_sources([tmp_path])
+    assert sources.keys() == {"data", "data.unicode17-0-0"} and packages == {"data"}

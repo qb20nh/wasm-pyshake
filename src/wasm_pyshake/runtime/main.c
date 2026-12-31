@@ -271,7 +271,15 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
     /* The same start every time, so that measuring it once is enough. */
     config.use_hash_seed = 1;
     config.hash_seed = 0;
-    if (!check(Py_PreInitialize(&preconfig)) || !check(Py_InitializeFromConfig(&config))) {
+    if (!check(Py_PreInitialize(&preconfig))) {
+        return ERROR;
+    }
+    /* There are no files, but some modules look at these names when they load. */
+    PyConfig_SetString(&config, &config.prefix, L"/");
+    PyConfig_SetString(&config, &config.exec_prefix, L"/");
+    PyConfig_SetString(&config, &config.base_prefix, L"/");
+    PyConfig_SetString(&config, &config.base_exec_prefix, L"/");
+    if (!check(Py_InitializeFromConfig(&config))) {
         return ERROR;
     }
     PyConfig_Clear(&config);
