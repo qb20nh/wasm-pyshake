@@ -229,13 +229,17 @@ def class_fields(node: ast.ClassDef) -> list[tuple[str, ast.expr | None]] | None
     return fields
 
 
-def without_fields(node: ast.ClassDef, fields) -> list[ast.stmt]:
+def without_fields(node: ast.ClassDef, fields, defaults: dict[str, ast.stmt] = {}) -> list[ast.stmt]:
+    """The body of a class, with ``defaults`` in the places of the fields."""
     names = {name for name, _ in fields}
-    return [
-        item
-        for item in node.body
-        if not (isinstance(item, ast.AnnAssign) and ast.unparse(item.target) in names)
-    ]
+    body = []
+    for item in node.body:
+        name = ast.unparse(item.target) if isinstance(item, ast.AnnAssign) else None
+        if name not in names:
+            body.append(item)
+        elif name in defaults:
+            body += place([defaults[name]], item)
+    return body
 
 
 def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
@@ -256,15 +260,15 @@ def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
                 item.needed = True
         return
     # Defaults stay readable on the class, except those made by a factory.
-    defaults = [
-        ast.Assign([ast.Name(name, ast.Store())], value)
+    defaults = {
+        name: ast.Assign([ast.Name(name, ast.Store())], value)
         for name, value in fields
         if value is not None and not (isinstance(value, ast.Call) and last_name(value) == "field")
-    ]
+    }
     for item in methods:
         # A measurement may have seen the one that ``dataclasses`` makes instead.
         item.stays = getattr(item, "name", "") == "__init__"
-    node.body = [*without_fields(node, fields), *place(defaults, node), *place(methods, node)]
+    node.body = [*without_fields(node, fields, defaults), *place(methods, node)]
     node.decorator_list.remove(call)
 
 

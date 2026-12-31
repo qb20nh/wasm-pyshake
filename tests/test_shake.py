@@ -601,3 +601,42 @@ def test_stand_ins_can_have_names():
     result = shake([("app", "run")], sources | {"app": dedent(source)}, packages, host_c_modules(),
                    ran={("app", "run", 3)}, named=True)  # fmt: skip
     assert "helper, = __stand_ins__((b'app\\thelper\\t2',))" in text(result)
+
+
+def test_names_of_a_class_do_not_keep_the_strategies():
+    source = """
+        import dataclasses
+        from hypothesis import strategies as st
+
+        ROW = st.lists(st.text())
+
+        @dataclasses.dataclass
+        class Sale:
+            item: str
+            count: int = 1
+            double = count * 2
+
+        def run(x):
+            return Sale(x).double
+    """
+    result = shaken(source)
+    assert "hypothesis" not in ast.unparse(result.modules["app"])
+    assert outcomes({"app": text(result)}, [0]) == ["2"]
+
+
+def test_a_decorated_function_is_named_with_the_line_that_python_gives_it():
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    source = dedent("""
+        def same(function): return function
+
+        @same
+        def helper(): return 1
+
+        def run(x): return helper()
+    """)
+    line = source.splitlines().index("@same") + 1
+    sources, packages = stdlib()
+    result = shake([("app", "run")], sources | {"app": source}, packages, host_c_modules(),
+                   ran={("app", "run", 7)}, named=True)  # fmt: skip
+    assert f"app\\thelper\\t{line}" in ast.unparse(result.modules["app"])

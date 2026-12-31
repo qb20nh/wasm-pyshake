@@ -147,6 +147,8 @@ class SmallBuild:
         self._shake(None)
         for _ in range(20):
             found = run(self.folder, ("whole.wasm", "candidate.bin"), self.new, functions=True)
+            if not found.functions:
+                raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
             self.functions |= found.functions
             self.lines |= found.lines
             before = len(self.names)

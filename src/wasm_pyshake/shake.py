@@ -173,15 +173,15 @@ def empty_unused(
         )
         stays = starts_later or getattr(node, "stays", False)
         if (module, node.name, line) not in ran and not stays:
-            node.body = [left_out(node, module, node.name, named)]
+            node.body = [left_out(node, module, node.name, line, named)]
             if not node.decorator_list:
                 node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
             empty_branches(node, module, lines, named)
 
 
-def left_out(at: ast.stmt, module: str, name: str, named: bool) -> ast.stmt:
-    text = repr(f"{module}\t{name}\t{at.lineno}".encode()) if named else ""
+def left_out(at: ast.stmt, module: str, name: str, line: int, named: bool) -> ast.stmt:
+    text = repr(f"{module}\t{name}\t{line}".encode()) if named else ""
     return place(parse_statements(f"{LEFT_OUT}({text})"), at)[0]
 
 
@@ -209,7 +209,7 @@ def empty_branches(function, module: str, lines: Set[Line], named: bool) -> None
             ):
                 continue
             own = names_bound(inside)
-            block[:] = [left_out(block[0], module, function.name, named)]
+            block[:] = [left_out(block[0], module, function.name, block[0].lineno, named)]
             # A name that a function sets anywhere is its own everywhere in it.
             if lost := own - names_bound(own_nodes(function.body)):
                 keep = parse_statements(f"if 0: {' = '.join(sorted(lost))} = 0")
@@ -491,8 +491,8 @@ class Shaker:
         if name in self.attributes:
             return
         self.attributes.add(name)
-        for item, module in self.waiting.pop(name, []):
-            self._keep(item, module)
+        for waiting in self.waiting.pop(name, []):
+            self._keep_inside(*waiting)
         for module in sorted(self.passed & self.live_modules):
             if name in self.modules[module].scope:
                 self.use_name(self.modules[module], name)
@@ -660,14 +660,17 @@ class Shaker:
     def _visit_class(self, node: ast.ClassDef, module: Module, local) -> None:
         for item in [*node.decorator_list, *node.bases, *node.keywords]:
             self._visit(item, module, local)
+        # These are not missing in the module.
+        own = names_bound(own_nodes(node.body)) - module.scope.keys()
+        inner = dict.fromkeys(own) | local
         for item in node.body:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
                 if is_dunder(item.name) or item.name in self.attributes or local:
-                    self._keep_inside(item, module, local)
+                    self._keep_inside(item, module, inner)
                 else:
-                    self.waiting[item.name].append((item, module))
+                    self.waiting[item.name].append((item, module, inner))
             else:
-                self._visit(item, module, local)
+                self._visit(item, module, inner)
                 self.live.add(id(item))
                 # Such as ``size = property(_get_size)``.
                 for part in ast.walk(item):
