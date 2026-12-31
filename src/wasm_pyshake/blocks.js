@@ -7,7 +7,8 @@
 //
 // A place gets a number wherever running code can come from elsewhere: at the
 // start of a function, a loop, and each arm of an ``if`` or ``try``, after the end
-// of a block, and after a branch that may not be taken. If a place never ran,
+// of a block, after a branch that may not be taken, and after a call, which may not
+// return. If a place never ran,
 // nothing from there to the end of the enclosing block did.
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -17,7 +18,7 @@ const MEMORY = 5;
 const EXPORT = 7;
 const PAGE = 65536;
 
-const leb = (value) => {
+export const leb = (value) => {
   const bytes = [];
   do {
     const low = value % 128;
@@ -27,10 +28,27 @@ const leb = (value) => {
   return Buffer.from(bytes);
 };
 
-class Reader {
-  constructor(bytes) {
+/** A signed 32-bit number, as in the operand of ``i32.const``. */
+export const signed = (value) => {
+  const bytes = [];
+  for (value |= 0; ; ) {
+    const low = value & 127;
+    value >>= 7;
+    if ((value === 0 && !(low & 64)) || (value === -1 && low & 64)) return [...bytes, low];
+    bytes.push(low | 128);
+  }
+};
+
+/** How many bytes each instruction reads. */
+export const LOADS = {
+  0x28: 4, 0x29: 8, 0x2a: 4, 0x2b: 8, 0x2c: 1, 0x2d: 1, 0x2e: 2, 0x2f: 2,
+  0x30: 1, 0x31: 1, 0x32: 2, 0x33: 2, 0x34: 4, 0x35: 4,
+};
+
+export class Reader {
+  constructor(bytes, position = 0) {
     this.bytes = bytes;
-    this.position = 0;
+    this.position = position;
     this.numbers = null; // a Set, when someone wants the constants
   }
 
@@ -114,7 +132,7 @@ class Reader {
           if (flags & 64) this.skip();
           const offset = this.unsigned();
           this.numbers?.add(offset);
-        } else if (code > 0xc4 || (code > 0x1f && code < 0x28)) {
+        } else if (code > 0xc4 || (code > 0x11 && code < 0x1a) || (code > 0x1c && code < 0x28)) {
           throw new Error(`Instruction 0x${code.toString(16)} at ${start} is not supported`);
         }
     }
@@ -123,7 +141,7 @@ class Reader {
 }
 
 /** Calls ``edit(id, body)`` for each section, and puts the results together. */
-function mapSections(wasm, edit) {
+export function mapSections(wasm, edit) {
   const reader = new Reader(wasm);
   const parts = [wasm.subarray(0, 8)];
   reader.position = 8;
@@ -187,7 +205,7 @@ function mapPlaces(code, visit, numbers = null) {
       } else if ([0x02, 0x03, 0x04, 0x06, 0x1f].includes(instruction)) {
         depth++;
         if (instruction === 0x03 || instruction === 0x04) arrive();
-      } else if (instruction === 0x0d) arrive();
+      } else if ([0x0d, 0x10, 0x11].includes(instruction)) arrive();
     }
     flush();
     if (reader.position !== end) throw new Error(`Function ${index} does not end where it should`);
@@ -195,6 +213,80 @@ function mapPlaces(code, visit, numbers = null) {
     functions.push(leb(body.length), body);
   }
   return { code: Buffer.concat(functions), places: place };
+}
+
+/** The number that a new function gets. */
+export function countFunctions(wasm) {
+  let functions = 0;
+  mapSections(wasm, (id, body) => {
+    const reader = new Reader(body);
+    if (id === 3) functions += reader.unsigned();
+    if (id !== 2) return;
+    for (let count = reader.unsigned(); count--; ) {
+      for (let names = 2; names--; ) {
+        const size = reader.unsigned();
+        reader.position += size;
+      }
+      const kind = body[reader.position++];
+      if (kind === 0) functions++, reader.skip();
+      else if (kind === 3) reader.position += 2;
+      else if (kind === 4) reader.position++, reader.skip();
+      else throw new Error("Expected no imported memory or table");
+    }
+  });
+  return functions;
+}
+
+/** Adds entries to a section that starts with their count. */
+export function append(body, entries) {
+  const reader = new Reader(body);
+  const count = reader.unsigned();
+  return Buffer.concat([leb(count + entries.length), body.subarray(reader.position), ...entries.map((e) => Buffer.from(e))]);
+}
+
+/** Adds functions after all others: ``{parameters, results, locals, body}``. */
+export function addFunctions(wasm, added) {
+  let types;
+  return mapSections(wasm, (id, body) => {
+    if (id === 1) {
+      types = new Reader(body).unsigned();
+      return append(body, added.map((f) => [0x60, f.parameters.length, ...f.parameters, f.results.length, ...f.results]));
+    }
+    if (id === 3) return append(body, added.map((_, i) => leb(types + i)));
+    if (id !== CODE) return body;
+    return append(body, added.map((f) => {
+      const locals = [f.locals.length, ...f.locals.flat()];
+      return [...leb(locals.length + f.body.length + 1), ...locals, ...f.body, 0x0b];
+    }));
+  });
+}
+
+/**
+ * Changes instructions one by one. ``change(code, reader, start)`` returns null, or
+ * bytes to put ``before`` an instruction or to use ``instead`` of it.
+ */
+export function mapInstructions(code, change) {
+  const reader = new Reader(code);
+  const count = reader.unsigned();
+  const functions = [leb(count)];
+  for (let index = 0; index < count; index++) {
+    const size = reader.unsigned();
+    const end = reader.position + size;
+    const kept = [];
+    let from = reader.position;
+    for (let locals = reader.unsigned(); locals--; ) reader.skip(2);
+    while (reader.position < end) {
+      const start = reader.position;
+      const action = change(reader.instruction(), reader, start);
+      if (!action) continue;
+      kept.push(code.subarray(from, start), action.before ?? action.instead);
+      from = action.before ? start : reader.position;
+    }
+    kept.push(code.subarray(from, end));
+    const body = Buffer.concat(kept);
+    functions.push(leb(body.length), body);
+  }
+  return Buffer.concat(functions);
 }
 
 export function owners(wasm) {

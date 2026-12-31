@@ -17,7 +17,12 @@ from wasm_pyshake.verify import NEVER, Outcome, run
 from wasm_pyshake.wasm import function_names, imported_functions
 from wasm_pyshake.whole import Whole
 
-OPTIMISE = ["--all-features", "--disable-custom-descriptors", "-g"]
+# What Emscripten uses for this build. All browsers have had these for years.
+FEATURES = """
+    bulk-memory bulk-memory-opt call-indirect-overlong exception-handling multivalue
+    mutable-globals nontrapping-float-to-int reference-types sign-ext
+""".split()
+OPTIMISE = ["--mvp-features", *(f"--enable-{name}" for name in FEATURES), "-g"]
 # Functions of main.c that must be able to report what is missing.
 REPORTERS = {"pyshake_stop", "pyshake_left_out"}
 FULL = ("full.wasm", "full.bin")

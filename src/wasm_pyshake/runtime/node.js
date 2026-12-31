@@ -7,6 +7,7 @@
 //   inputs     a file with the length (4 bytes) and the marshalled arguments of each call
 //   outputs    gets one line of JSON for each call
 //   cover      gets the first call (4 bytes) that ran each block, for an instrumented file
+//   used       gets a byte for each byte of data, for a file that trace.js changed
 //   functions  gets the Python functions that ran
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -15,7 +16,7 @@ import { MissingCode, PythonError, startInstance } from "./instance.js";
 
 const NEVER = 0xffffffff;
 const settings = JSON.parse(readFileSync(process.argv[2]));
-const { folder, small, full, inputs, outputs, cover, functions } = settings;
+const { folder, small, full, inputs, outputs, cover, used, functions } = settings;
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
 const starter = ([wasm, app]) => {
   let files;
@@ -45,11 +46,28 @@ const note = (index) => {
   return known - before;
 };
 
+// What was written before a call is not there any more after a reset.
+let atStart;
+const READ = 2;
+const startNotes = () => {
+  const notes = new Uint8Array(instance.exports.used.buffer);
+  atStart ??= notes.slice();
+  for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
+};
+const total = [];
+const keepNotes = () => {
+  new Uint8Array(instance.exports.used.buffer).forEach((note, i) => (total[i] = Math.max(total[i] ?? 0, note)));
+};
+
 const call = async (data) => {
   const line = {};
   let outcome;
   try {
-    instance ??= await start();
+    if (!instance) {
+      instance = await start();
+      atStart = undefined;
+    }
+    if (used) startNotes();
     outcome = instance.call(data);
   } catch (error) {
     if (error instanceof MissingCode) {
@@ -80,6 +98,7 @@ for (let position = 0; position < data.length; ) {
   const size = data.readUInt32LE(position);
   position += 4 + size;
   const line = await call(data.subarray(position - size, position));
+  if (used && instance) keepNotes();
   if (cover && instance) line.blocks = note(lines.length);
   lines.push(line);
 }
@@ -87,5 +106,6 @@ if (functions) {
   keepFunctions();
   writeFileSync(functions, [...ran].join("\n"));
 }
+if (used) writeFileSync(used, Uint8Array.from(total));
 if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

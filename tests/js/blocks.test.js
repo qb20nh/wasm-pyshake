@@ -1,23 +1,8 @@
-// Needs wasm-as from Binaryen: set WASM_AS, or WASM_PYSHAKE_WORK.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { constants, instrument, owners, strip } from "../../src/wasm_pyshake/blocks.js";
+import { assemble, skip } from "./assemble.js";
 
-const work = process.env.WASM_PYSHAKE_WORK;
-const sdk = work && readdirSync(work).find((name) => /^emsdk-[\d.]+$/.test(name));
-const assembler = process.env.WASM_AS ?? (sdk && join(work, sdk, "upstream/bin/wasm-as"));
-const skip = assembler ? false : "wasm-as is not available";
-const folder = mkdtempSync(join(tmpdir(), "blocks-"));
-
-const assemble = (text) => {
-  writeFileSync(join(folder, "a.wat"), text);
-  execFileSync(assembler, ["--all-features", join(folder, "a.wat"), "-o", join(folder, "a.wasm")]);
-  return readFileSync(join(folder, "a.wasm"));
-};
 const start = (wasm) => new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
 const measure = (wasm, inputs) => {
   const run = start(instrument(wasm));
@@ -79,4 +64,17 @@ test("constants include both halves of a long number, and offsets", { skip }, ()
     program(`(i64.store offset=77 (i32.const 0) (i64.const 0x0000123400005678)) (i32.const -4)`),
   );
   for (const value of [77, 0x1234, 0x5678, 0xfffffffc]) assert.ok(constants(wasm).includes(value));
+});
+
+test("an instruction that is not known is refused, not skipped", { skip }, () => {
+  const wasm = assemble(`(module (type $t (func (result i32))) (memory 1) (func $g (type $t) (i32.const 6))
+    (elem declare func $g) (func (export "f") (result i32) (call_ref $t (ref.func $g))))`);
+  assert.throws(() => instrument(wasm), /0x14 .* is not supported/);
+});
+
+test("code after a call that did not return is left out", { skip }, () => {
+  const wasm = assemble(program(`(try (result i32) (do (call $boom ${x}) (i32.const 77)) (catch $t))`));
+  const small = strip(wasm, measure(wasm, [5]).marks);
+  assert.equal(start(small).f(5), 5);
+  assert.ok(small.length < wasm.length && !constants(small).includes(77));
 });

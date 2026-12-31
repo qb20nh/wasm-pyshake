@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { guard, readData } from "../../src/wasm_pyshake/guard.js";
+import { dataNotes, prepareData } from "../../src/wasm_pyshake/runtime/exact.js";
+import { trace } from "../../src/wasm_pyshake/trace.js";
+import { assemble, skip } from "./assemble.js";
+
+const TEXT = "abcdefghijklmnopqrstuvwx";
+const make = (body) => assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "${TEXT}")
+  (func (export "f") (param $x i32) (result i32) ${body}))`);
+const start = (bytes) => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
+
+/** The exact file for these inputs, and a function that runs it. */
+const exact = (wasm, inputs, end = 60) => {
+  const traced = start(trace(wasm, end));
+  for (const x of inputs) traced.f(x);
+  const file = guard(wasm, new Uint8Array(traced.used.buffer).slice(0, end), 1024);
+  const run = (x) => {
+    const module = new WebAssembly.Module(file);
+    const { memory, f } = new WebAssembly.Instance(module, {}).exports;
+    prepareData(memory, dataNotes(module));
+    return f(x);
+  };
+  return { file, run };
+};
+const stops = (run) => assert.throws(run, WebAssembly.RuntimeError);
+
+for (const [name, load, size] of [
+  ["i32.load", "(i32.load (local.get $x))", 4], ["i32.load8_s", "(i32.load8_s (local.get $x))", 1],
+  ["i32.load16_u", "(i32.load16_u (local.get $x))", 2],
+  ["i64.load", "(i32.wrap_i64 (i64.shr_u (i64.load (local.get $x)) (i64.const 32)))", 8],
+  ["i64.load32_u", "(i32.wrap_i64 (i64.load32_u (local.get $x)))", 4],
+  ["f64.load", "(i32.wrap_i64 (i64.reinterpret_f64 (f64.load (local.get $x))))", 8],
+  ["f32.load", "(i32.reinterpret_f32 (f32.load (local.get $x)))", 4],
+]) {
+  test(`${name} gives the same for data that was read, and stops for any other`, { skip }, () => {
+    const wasm = make(load);
+    const { file, run } = exact(wasm, [20]);
+    assert.equal(run(20), start(wasm).f(20));
+    for (let x = 16; x < 40 - size; x++) if (x !== 20) stops(() => run(x)); // Even if they overlap.
+    assert.equal(readData(file).filter((value) => value).length, size);
+  });
+}
+
+test("the file has no byte that was not read", { skip }, () => {
+  const { file } = exact(make("(i32.load8_u offset=2 (local.get $x))"), [16, 21]);
+  const data = readData(file);
+  assert.deepEqual([...data.keys()].filter((i) => data[i]), [18, 23]);
+});
+
+test("zeros that were read are told from bytes that are missing", { skip }, () => {
+  const { run } = exact(make("(i32.load8_u (local.get $x))"), [50]);
+  assert.equal(run(50), 0);
+  stops(() => run(51));
+});
+
+test("memory that is written before it is read works, also where it starts as zero", { skip }, () => {
+  const wasm = make(`(if (local.get $x) (then (i32.store8 (i32.const 45) (local.get $x)))) (i32.load8_u (i32.const 45))`);
+  const { run } = exact(wasm, [7]);
+  assert.equal(run(9), 9);
+  // This input reads the byte before anything wrote it: it is zero, not garbage.
+  assert.equal(run(0), 0);
+});
+
+test("copies check what they copy", { skip }, () => {
+  const wasm = make(`(memory.copy (i32.const 2000) (local.get $x) (i32.const 3)) (i32.load8_u (i32.const 2002))`);
+  const { run } = exact(wasm, [17]);
+  assert.equal(run(17), "d".charCodeAt(0));
+  stops(() => run(18));
+});
+
+test("memory past the data is not checked", { skip }, () => {
+  const { run } = exact(make("(i32.store (i32.const 3000) (local.get $x)) (i32.load (i32.const 3000))"), []);
+  assert.equal(run(5), 5);
+});

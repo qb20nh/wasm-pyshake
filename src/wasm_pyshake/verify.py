@@ -75,6 +75,7 @@ class Measured:
     first: list[int]  # for each block, the first call that ran it
     functions: set[tuple[str, str, int]]
     lines: set[tuple[str, int]]
+    used: bytes  # for each byte of data, 2 if the program read it
     names: set[str]  # that the program asked for, but that were left out
 
 
@@ -85,6 +86,7 @@ def run(
     full: tuple[str, str] | None = None,
     cover: bool = False,
     functions: bool = False,
+    used: bool = False,
     jobs: int | None = None,
 ) -> Measured:
     """Make these calls in a WebAssembly build.
@@ -93,18 +95,19 @@ def run(
         small: the names of its wasm file and its Python code
         full: the same for the build to turn to when code is missing
         cover: whether the wasm file marks its blocks
+        used: whether the wasm file notes the use of its data
         functions: whether to note the Python functions and lines that run
     """
     jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
 
-    def part(number: int) -> tuple[list[Outcome], bytes, str]:
+    def part(number: int) -> tuple[list[Outcome], bytes, str, bytes]:
         with tempfile.TemporaryDirectory() as temporary:
-            paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions")}
+            paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions", "used")}
             calls = [encode(kwargs) for kwargs in inputs[number::jobs]]
             Path(paths["inputs"]).write_bytes(
                 b"".join(len(call).to_bytes(4, "little") + call for call in calls)
             )
-            chosen = {"cover": cover, "functions": functions, "inputs": True, "outputs": True}
+            chosen = {"used": used, "cover": cover, "functions": functions, "inputs": True, "outputs": True}
             config = {name: path for name, path in paths.items() if chosen[name]}
             config |= {"folder": str(folder), "small": small, "full": full}
             if (folder / "names.json").exists():
@@ -120,6 +123,7 @@ def run(
                 [read_outcome(json.loads(line)) for line in lines],
                 Path(paths["cover"]).read_bytes() if cover else b"",
                 Path(paths["functions"]).read_text() if functions else "",
+                Path(paths["used"]).read_bytes() if used else b"",
             )
 
     with ThreadPoolExecutor(jobs) as pool:
@@ -129,7 +133,9 @@ def run(
     ran: set[tuple[str, str, int]] = set()
     lines: set[tuple[str, int]] = set()
     names: set[str] = set()
-    for number, (own, marks, text) in enumerate(parts):
+    notes = b""
+    for number, (own, marks, text, bytes_used) in enumerate(parts):
+        notes = bytes(map(max, notes, bytes_used)) if notes else bytes_used
         outcomes[number::jobs] = own
         # Turn the numbers of calls in this part into numbers in ``inputs``.
         mine = [
@@ -148,7 +154,7 @@ def run(
                 ran.add((module, name, int(number_of_line)))
             else:
                 lines.add((module, int(number_of_line)))
-    return Measured(outcomes, first, ran, lines, names)
+    return Measured(outcomes, first, ran, lines, notes, names)
 
 
 def read_outcome(line: dict) -> Outcome:
