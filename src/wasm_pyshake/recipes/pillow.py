@@ -124,9 +124,6 @@ def use_browser(text: str) -> str:
     return before + name + replace_once(after, "    // Setup config for this frame\n", BROWSER_WEBP_STILL)
 
 
-SERVICES = Path(__file__).parent.parent / "runtime" / "services.lib.js"
-
-
 def add_missing_arguments(text: str, functions: list[str]) -> str:
     for function in functions:
         text, count = re.subn(
@@ -199,5 +196,4 @@ RECIPE = Recipe(
     },
     python=python_source,
     compile=compile_pillow,
-    link=(f"--js-library={SERVICES}",),
 )

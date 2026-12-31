@@ -46,12 +46,13 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
     archives += cpython.libraries(interpreter)
     table = module_table(modules)
     extra = sorted({flag for recipe in recipes for flag in recipe.link})
-    code = [RUNTIME / "main.c", RUNTIME / "system.c"]
+    code = [RUNTIME / "main.c", RUNTIME / "system.c", RUNTIME / "files.c"]
+    library = RUNTIME / "services.lib.js"
     flags = [
         "-O3", *COMMON, "-lm", "--profiling-funcs",
         "-sMODULARIZE", "-sEXPORT_ES6", "-sENVIRONMENT=web,worker,node", "-sFILESYSTEM=0",
         "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=2GB",
-        "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8", *extra,
+        "-sEXPORTED_FUNCTIONS=_malloc", "-sEXPORTED_RUNTIME_METHODS=HEAPU8", f"--js-library={library}", *extra,
     ]  # fmt: skip
 
     # With the stack first, all data is above 5 MB, where few ordinary numbers are.
@@ -84,5 +85,5 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         shutil.rmtree(folder / "moved")
 
     # The folders of the archives are named after what is in them.
-    key = [*flags, f"{STACK} {MOVE}", table, *(path.read_bytes() for path in [*code, RUNTIME / "services.lib.js"]), *map(str, archives)]
+    key = [*flags, f"{STACK} {MOVE}", table, *(path.read_bytes() for path in [*code, library]), *map(str, archives)]
     return toolchain.cached("whole", key, build)

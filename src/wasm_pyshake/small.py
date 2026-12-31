@@ -54,6 +54,7 @@ class SmallBuild:
         self.functions: set[Function] = set()
         self.lines: set[Line] = set()
         self.docs: set[Function] = set()
+        self.files: set[str] = set()
         # Names that the program puts together, and names that nothing has.
         self.names: set[str] = set()
         self.absent: set[str] = set()
@@ -197,6 +198,7 @@ class SmallBuild:
             self.first = [min(pair) for pair in zip(self.first, first, strict=True)]
         else:
             self.first = self.first or first
+        self.files |= found.files
         self.marked |= dict.fromkeys(numbers, self._digest())
         return dict(zip(numbers, found.outcomes, strict=True))
 

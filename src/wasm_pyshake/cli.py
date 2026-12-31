@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import shutil
 import sys
@@ -82,17 +83,45 @@ def run_build(options: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name in [*FIRST, *FALLBACK, "names.json"]:
         (out / name).unlink(missing_ok=True)
-        if name == "webp.js":
+        if name in ("webp.js", "files.js", "files.json"):
             continue
         source = next((f / name for f in (build, RUNTIME) if (f / name).exists()), None)
         if source and not (options.mode == "strip" and name in FALLBACK):
             shutil.copyfile(source, out / name)
-    if options.browser:
-        (out / "services.js").write_text('export { createSession } from "./webp.js";\n')
-        shutil.copyfile(RUNTIME / "webp.js", out / "webp.js")
+    write_services(out, "webp" in options.browser, whole.files, small.files)
     shaken = small.shaken
     print()
     print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules), small.audit()), end="")
+
+
+def write_services(out: Path, webp: bool, files: dict[str, Path], first: set[str]) -> None:
+    """Write what the browser does for this build, and the data files of its packages.
+
+    Args:
+        first: files that measured inputs opened. Each call may need them.
+    """
+    shutil.rmtree(out / "files", ignore_errors=True)
+    lines, sessions = [], []
+    if files:
+        for name, path in files.items():
+            target = out / f"files{name}"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        sizes = {name: path.stat().st_size for name, path in files.items()}
+        (out / "files.json").write_text(json.dumps({"sizes": sizes, "first": sorted(first)}))
+        lines.append('import { createSession as files } from "./files.js";')
+        sessions.append("files(base)")
+    if webp:
+        lines.append('import { createSession as webp } from "./webp.js";')
+        sessions.append("full ? undefined : webp()")
+    if not sessions:
+        return
+    lines.append('import { combine } from "./instance.js";')
+    lines.append(f"export const createSession = (base, full) => combine([{', '.join(sessions)}]);")
+    (out / "services.js").write_text("\n".join(lines) + "\n")
+    for name, wanted in (("files.js", files), ("webp.js", webp)):
+        if wanted:
+            shutil.copyfile(RUNTIME / name, out / name)
 
 
 def main() -> None:

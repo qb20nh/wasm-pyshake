@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from wasm_pyshake.bundle import host_c_modules, pack, read_sources
+from wasm_pyshake.bundle import host_c_modules, pack, read_files, read_sources
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.link import link
 from wasm_pyshake.recipes import Recipe, cpython, names_in_folder
@@ -58,6 +59,7 @@ class Whole:
     c_names: set[str]
     shaken: Shaken
     absent: set[str]
+    files: dict[str, Path] = field(default_factory=dict)
 
 
 def build_whole(
@@ -87,8 +89,12 @@ def build_whole(
         if path.suffix in (".wasm", ".mjs", ".map", ".json"):
             (out / path.name).unlink(missing_ok=True)
             (out / path.name).symlink_to(path)
+    files = read_files([*paths, *zip(folders[1:], (recipe.name for recipe in recipes), strict=True)])
+    if files:
+        known = {name: {"size": path.stat().st_size, "from": str(path.resolve())} for name, path in files.items()}
+        (out / "known-files.json").write_text(json.dumps(known))
     absent = shaken.c_modules - c_modules.keys()
-    return Whole(out, start, sources, packages, c_modules, c_names, shaken, absent)
+    return Whole(out, start, sources, packages, c_modules, c_names, shaken, absent, files)
 
 
 def pack_all(entry: tuple[str, str], sources: dict[str, str], packages: set[str]) -> bytes:

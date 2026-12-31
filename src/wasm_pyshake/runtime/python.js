@@ -15,8 +15,10 @@ export { MissingCode, PythonError };
  *   then runs again from its start. Without it, such a call fails.
  * @param {() => Promise<Object<string, string>>} [options.names] loads names.json,
  *   for the message of such a failure
+ * @param {(full: boolean) => Promise<object>} [options.session] what the browser does
+ *   for one call, see ``combine`` in instance.js
  */
-export function createPython({ createModule, small, full, names }) {
+export function createPython({ createModule, small, full, names, session = async () => undefined }) {
   const load = async (build, name) => {
     try {
       return await build();
@@ -30,12 +32,11 @@ export function createPython({ createModule, small, full, names }) {
     return {
       async call(data) {
         // After a failure, the next call tries again.
-        files ??= await load(build, name);
-        // The full build does all by itself.
-        const session = name === "small" ? await createSession?.() : undefined;
+        const [own, services] = await Promise.all([files ?? load(build, name), session(name === "full")]);
+        files = own;
         const run = async () => {
           instance ??= await startInstance(createModule, files.wasm, files.app);
-          return instance.call(data, session);
+          return instance.call(data, services);
         };
         try {
           for (;;) {
@@ -119,5 +120,6 @@ export async function loadPython(base, { full = true } = {}) {
     small: load("runtime.wasm", "app.bin"),
     full: full ? load("full.wasm", "full.bin") : undefined,
     names: async () => (await get("names.json")).json(),
+    session: async (full) => createSession?.(base, full),
   });
 }

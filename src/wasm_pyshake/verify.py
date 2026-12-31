@@ -78,6 +78,7 @@ class Measured:
     docs: set[tuple[str, str, int]]  # functions whose docstring was read
     used: bytes  # a note for each byte of data, see node.js
     names: set[str]  # that the program asked for, but that were left out
+    files: set[str]  # that it opened
 
 
 def run(
@@ -103,18 +104,20 @@ def run(
     # Some calls take much longer than others, so nobody gets too many at once.
     count = min(len(inputs), jobs * 4) if jobs > 1 and len(inputs) >= jobs * 8 else jobs
 
-    def part(number: int) -> tuple[list[Outcome], bytes, str, bytes]:
+    def part(number: int) -> tuple[list[Outcome], bytes, str, bytes, list[str]]:
         with tempfile.TemporaryDirectory() as temporary:
-            paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions", "used")}
+            paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions", "used", "opened")}
             calls = [encode(kwargs) for kwargs in inputs[number::count]]
             Path(paths["inputs"]).write_bytes(
                 b"".join(len(call).to_bytes(4, "little") + call for call in calls)
             )
-            chosen = {"used": used, "cover": cover, "functions": functions, "inputs": True, "outputs": True}
+            chosen = {"opened": False, "used": used, "cover": cover, "functions": functions, "inputs": True, "outputs": True}
             config = {name: path for name, path in paths.items() if chosen[name]}
             config |= {"folder": str(folder), "small": small, "full": full}
             if (folder / "names.json").exists():
                 config["names"] = "names.json"
+            if (folder / "known-files.json").exists():
+                config |= {"files": str(folder / "known-files.json"), "opened": paths["opened"]}
             if (folder / "browser").exists():
                 config["python"] = sys.executable
             settings_file = Path(temporary, "settings")
@@ -129,6 +132,7 @@ def run(
                 Path(paths["cover"]).read_bytes() if cover else b"",
                 Path(paths["functions"]).read_text() if functions else "",
                 Path(paths["used"]).read_bytes() if used else b"",
+                json.loads(Path(paths["opened"]).read_text()) if "opened" in config else [],
             )
 
     with ThreadPoolExecutor(jobs) as pool:
@@ -140,9 +144,11 @@ def run(
     names: set[str] = set()
     docs: set[tuple[str, str, int]] = set()
     notes = b""
-    for number, (own, marks, text, bytes_used) in enumerate(parts):
+    files: set[str] = set()
+    for number, (own, marks, text, bytes_used, opened) in enumerate(parts):
         notes = bytes(map(max, notes, bytes_used)) if notes and bytes_used else notes or bytes_used
         outcomes[number::count] = own
+        files.update(opened)
         # Turn the numbers of calls in this part into numbers in ``inputs``.
         mine = [
             NEVER if call == NEVER else number + call * count for call in memoryview(marks).cast("I")
@@ -163,7 +169,7 @@ def run(
                 ran.add((module, name, int(number_of_line)))
             else:
                 lines.add((module, int(number_of_line)))
-    return Measured(outcomes, first, ran, lines, docs, notes, names)
+    return Measured(outcomes, first, ran, lines, docs, notes, names, files)
 
 
 def read_outcome(line: dict) -> Outcome:

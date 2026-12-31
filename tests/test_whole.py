@@ -88,7 +88,7 @@ def run(x):
     (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
     missing = "FileNotFoundError"
     assert (found.result or found.error).splitlines() == [
-        "False", "False", "False", "False", missing, missing, missing, missing, missing, missing, missing,
+        "False", "False", "False", "False", missing, "OSError", missing, missing, missing, missing, missing,
         missing, missing, "'/tmp/a'", "'/'", "OSError", "False", "None",
     ]  # fmt: skip
 
@@ -108,3 +108,33 @@ def run(x):
     assert values[-3] != values[-2]
     assert first < later < first + 1
     assert "datetime.datetime(2025, 1, 1, 0, 0" in one and "'UTC'" in one
+
+
+def test_a_package_can_read_its_files(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("data")
+    (folder / "pack" / "more").mkdir(parents=True)
+    (folder / "pack" / "__init__.py").write_text('''"""About it."""
+from __future__ import annotations
+import os, pathlib
+HERE = pathlib.Path(__file__).parent
+def read():
+    with open(HERE / "more" / "text.txt", encoding="utf-8") as file: text = file.read()
+    with open(HERE / "bytes.bin", "rb") as file:
+        file.seek(-2, 2)
+        end = file.read()
+        file.seek(1)
+        some = file.read(2)
+    return [text, end, some, sorted(os.listdir(HERE)), sorted(p.name for p in HERE.rglob("*.txt")), os.path.getsize(HERE / "bytes.bin"),
+            (HERE / "more").is_dir(), (HERE / "gone.txt").exists(), os.access(HERE / "bytes.bin", os.W_OK)]
+''')
+    (folder / "pack" / "more" / "text.txt").write_text("한글\nlines\n", "utf-8")
+    (folder / "pack" / "bytes.bin").write_bytes(bytes(range(256)) * 300)
+    (folder / "data_app.py").write_text("import pack\ndef run(x): return repr(pack.read())\n")
+    whole = build_whole(toolchain, Entry("data_app", "run", None, {}), [(folder, "pack"), folder], [], folder / "out")
+    assert set(whole.files) == {"/lib/pack/more/text.txt", "/lib/pack/bytes.bin"}
+    found = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}] * 2, jobs=1)
+    assert found.files == set(whole.files)
+    for outcome in found.outcomes:
+        assert outcome.error is None
+        # There is no source code: it is not data.
+        assert eval(outcome.result) == ["한글\nlines\n", b"\xfe\xff", b"\1\2", ["bytes.bin", "more"], ["text.txt"], 76800, True, False, False]

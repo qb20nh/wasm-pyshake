@@ -11,17 +11,20 @@
 //              0 if no call used it, 1 if it is written before the first call, 2 if some
 //              call wrote it before reading it, and 3 if the program read it
 //   functions  gets the Python functions that ran
+//   files      a file with the real place and the size of each file that the program can read
+//   opened     gets the ones that it opened
 //   python     a Python with Pillow, if the browser is to encode images. That does it here.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
-import { MissingCode, PythonError, startInstance, Waiting } from "./instance.js";
+import { fileStore } from "./files.js";
+import { combine, MissingCode, PythonError, startInstance, Waiting } from "./instance.js";
 import { webpSession } from "./webp.js";
 
 const NEVER = 0xffffffff;
 const settings = JSON.parse(readFileSync(process.argv[2]));
-const { folder, small, full, inputs, outputs, cover, used, functions, python } = settings;
+const { folder, small, full, inputs, outputs, cover, used, functions, python, files, opened } = settings;
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
 const starter = ([wasm, app]) => {
   let files;
@@ -36,19 +39,19 @@ const names = settings.names && JSON.parse(readFileSync(join(folder, settings.na
 let instance;
 let fullInstance;
 let first; // for each block, the first call that ran it
-let known = 0;
+let marked = 0;
 
 const note = (index) => {
   const marks = new Uint8Array(instance.exports.cov.buffer);
   first ??= new Uint32Array(marks.length).fill(NEVER);
-  const before = known;
+  const before = marked;
   for (let place = 0; place < marks.length; place++) {
     if (marks[place] && first[place] === NEVER) {
       first[place] = index;
-      known++;
+      marked++;
     }
   }
-  return known - before;
+  return marked - before;
 };
 
 // What was written before a call is not there any more after a reset.
@@ -86,9 +89,15 @@ const encoder = {
   },
 };
 
+const known = files ? JSON.parse(readFileSync(files)) : {};
+const store = files && fileStore(
+  Object.fromEntries(Object.entries(known).map(([path, { size }]) => [path, size])),
+  async (path) => new Uint8Array(readFileSync(known[path].from)),
+);
+
 /** Run a call again until it does not have to wait. */
 const callAndWait = async (data) => {
-  const session = python && webpSession(encoder);
+  const session = await combine([store?.(), python && webpSession(encoder)]);
   for (;;) {
     try {
       if (!instance) {
@@ -124,7 +133,16 @@ const call = async (data) => {
       if (startFull) {
         fullInstance ??= await startFull();
         try {
-          outcome = fullInstance.call(data);
+          for (const session = await combine([store?.()]); ; ) {
+            try {
+              outcome = (fullInstance ??= await startFull()).call(data, session);
+              break;
+            } catch (another) {
+              if (!(another instanceof Waiting)) throw another;
+              fullInstance = undefined;
+              await another.promise;
+            }
+          }
         } catch (another) {
           if (!(another instanceof PythonError)) throw another;
           error = another;
@@ -153,6 +171,7 @@ if (functions) {
   keepFunctions();
   writeFileSync(functions, [...ran].join("\n"));
 }
+if (opened) writeFileSync(opened, JSON.stringify([...(store?.loaded.keys() ?? [])]));
 if (used) writeFileSync(used, total ?? "");
 if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

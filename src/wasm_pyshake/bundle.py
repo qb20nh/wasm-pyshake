@@ -11,7 +11,7 @@ from collections.abc import Set
 from pathlib import Path
 from types import CodeType
 
-from wasm_pyshake.shake import IMPORTLIB
+from wasm_pyshake.shake import IMPORTLIB, is_standard
 
 # Folders of the standard library that no program needs.
 IGNORED = {"test", "idlelib", "site-packages", "lib-dynload", "turtledemo", "ensurepip", "config"}
@@ -51,6 +51,48 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
             # How Python was built is not known, and has no use here.
             sources["_sysconfigdata__emscripten_wasm32-emscripten"] = "build_time_vars = {}"
     return sources, packages
+
+
+# Where the files of packages seem to be.
+LIBRARY = "/lib"
+# These are not data.
+CODE = {".py", ".pyc", ".pyi", ".pyx", ".pxd", ".so", ".pyd", ".c", ".h", ".cpp", ".hpp", ".a"}
+
+
+def read_files(folders: list[Path | tuple[Path, str]]) -> dict[str, Path]:
+    """The data files of packages, by the path that programs see.
+
+    Only of packages, and not of the folders with the program itself. Those can have
+    files that nobody meant to publish.
+    """
+    files = {}
+    for folder, only in (item for item in folders if isinstance(item, tuple)):
+        for path in sorted((folder / only).rglob("*")):
+            parts = path.relative_to(folder).parts
+            hidden = any(part.startswith(".") or part in ("tests", "__pycache__") for part in parts)
+            if path.is_file() and path.suffix not in CODE and not hidden:
+                files["/".join([LIBRARY, *parts])] = path
+    return files
+
+
+def add_place(tree: ast.Module, name: str, is_package: bool) -> None:
+    """Set ``__file__`` in a module that looks at it.
+
+    Those of Python itself have no files to look for, and some take other paths then.
+    """
+    if is_standard(name):
+        return
+    if not any(isinstance(node, ast.Name) and node.id == "__file__" for node in ast.walk(tree)):
+        return
+    path = "/".join([LIBRARY, *name.split("."), *(["__init__"] if is_package else [])]) + ".py"
+    start = 0
+    for start, item in enumerate(tree.body):
+        future = isinstance(item, ast.ImportFrom) and item.module == "__future__"
+        if not future and not (start == 0 and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)):
+            break
+    line = ast.parse(f"__file__ = {path!r}").body
+    tree.body[start:start] = [ast.copy_location(node, tree.body[start]) for node in line]
+    ast.fix_missing_locations(tree)
 
 
 def host_c_modules() -> dict[str, set[str]]:
@@ -94,6 +136,7 @@ def pack(
     result = b"".join(name.encode() + b"\0" for name in entry)
     result += bloom(removed, absent) + struct.pack("<i", len(modules))
     for name, tree in modules.items():
+        add_place(tree, name, name in packages)
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
         data = marshal.dumps(code if lines else without_line_tables(code))
         size = -len(data) if name in packages else len(data)

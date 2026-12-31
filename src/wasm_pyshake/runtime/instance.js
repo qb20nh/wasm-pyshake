@@ -23,11 +23,20 @@ export class Waiting extends Error {
   }
 }
 
-/** What the C code gets if the browser does nothing for it. See webp.js. */
+/** What the C code gets if the browser does nothing for it. See webp.js and files.js. */
 const NO_SERVICES = {
   begin() {},
-  imports: { webp_start: () => 0, webp_frame() {}, webp_finish: () => 0, webp_take() {} },
+  imports: { webp_start: () => 0, webp_frame() {}, webp_finish: () => 0, webp_take() {}, file_size: () => -1, file_take() {}, file_name: () => -1 },
 };
+
+/** One session with all that these do. Some of them can be undefined, or a promise. */
+export async function combine(sessions) {
+  const parts = [NO_SERVICES, ...(await Promise.all(sessions)).filter(Boolean)];
+  return {
+    begin: (getMemory) => parts.forEach((part) => part.begin(getMemory)),
+    imports: Object.assign({}, ...parts.map((part) => part.imports)),
+  };
+}
 
 /** The program needed code that this build left out. */
 export class MissingCode extends Error {
