@@ -39,7 +39,9 @@ for (const format of formats.split(",")) {
   }
 }
 console.log("rare loads", rareLoads);
-if (profile !== "-") {
+if (profile !== "-" && instance.exports.cov) {
+  writeFileSync(profile, new Uint8Array(instance.exports.cov.buffer));
+} else if (profile !== "-") {
   const size = instance.exports.__write_profile(0, 0);
   const p = module.ccall("malloc", "number", ["number"], [size]);
   instance.exports.__write_profile(p, size);

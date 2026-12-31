@@ -4,9 +4,9 @@
 
 **Goal:** 진입 함수와 입력 전략만 받아, 제거 목록 없이 작은 WebAssembly 파이썬을 만드는 명령줄 툴.
 
-**Architecture:** 정적 분석이 파이썬 코드를 `app.bin`(닿는 코드)과 `full.bin`(전체)으로 나눈다. CPython과 C 확장은 고치지 않고 정적 링크한 뒤, 퍼징으로 잰 프로필에 따라 `wasm-split`이 `runtime.wasm`과 `rare.wasm`으로 나눈다. 새 입력으로 결과를 비교하고, 추가 파일이 필요했던 입력은 다음 빌드의 측정에 넣는다.
+**Architecture:** 정적 분석이 파이썬 코드를 `app.bin`(닿는 코드)과 `full.bin`(전체)으로 나눈다. CPython과 C 확장은 고치지 않고 정적 링크해 `full.wasm`을 만들고, 퍼징으로 잰 블록만 남겨 `runtime.wasm`을 만든다. 뺀 곳에 닿으면 전체 빌드로 그 호출을 다시 한다. 새 입력으로 결과를 비교하고, 전체 빌드가 필요했던 입력은 다음 빌드의 측정에 넣는다.
 
-**Tech Stack:** Python 3.14(host도 툴이 빌드), Hypothesis 6.179 이상, Emscripten 5.0.3(`wasm-split` 포함), Node 22 이상, uv, pytest, `node --test`.
+**Tech Stack:** Python 3.14(host도 툴이 빌드), Hypothesis 6.179 이상, Emscripten 5.0.3(`wasm-opt` 포함), Node 22 이상, uv, pytest, `node --test`.
 
 **Spec:** `docs/superpowers/specs/2026-12-30-wasm-pyshake-design.md`
 
@@ -14,25 +14,25 @@
 
 - 버전 고정: CPython 3.14.2, Pillow 12.2.0, FreeType 2.14.3, libwebp 1.6.0, Emscripten 5.0.3. 주소와 SHA-256은 gh-space-shooter `web/runtime/build.sh`의 값을 그대로 쓴다.
 - 툴과 레시피에 "안 쓰는 이름" 목록을 두지 않는다. 레시피에는 빌드에 필요한 것(소스, 플래그, 호출 규약 수정)만 둔다.
-- 코드를 고치지 않고 옮긴다. 데이터는 옮긴 코드만 참조한다고 확인된 것만 옮긴다.
+- 실행된 코드만 첫 파일에 남기고, 고치지 않은 전체 빌드를 따로 둔다. 데이터는 남은 코드가 참조하지 않는다고 확인된 것만 뺀다.
 - 기본은 안전 모드. 완전 제거 모드는 `--mode strip`.
 - 줄이기 전 wasm과는 모든 형식을 바이트로 비교한다. 일반 파이썬과는 GIF·SVG는 바이트, WebP는 픽셀과 프레임 시간으로 비교한다.
 - 크기는 gzip -9 기준. 목표는 처음 받는 파일(`runtime.wasm` + `app.bin` + JS)의 합 약 620KB 이하.
-- `wasm-split`에는 늘 `--all-features --disable-custom-descriptors`를 준다. 내보낸 이름은 짧아지므로 이름에 의존하지 않는다.
+- `wasm-opt`에는 늘 `--all-features --disable-custom-descriptors`를 준다. 내보낸 이름은 짧아지므로 이름에 의존하지 않는다.
 - 보고서에는 "퍼징은 증명이 아니다"라는 문장을 넣는다.
 - 작업은 `wasm-pyshake`의 `design`에서 딴 브랜치에서 한다. gh-space-shooter의 `main`과 `feat/github-pages`에는 푸시하지 않는다.
 - 느린 테스트는 `@pytest.mark.slow`로 표시하고, `WASM_PYSHAKE_WORK`가 가리키는 작업 폴더의 다운로드와 오브젝트를 다시 쓴다.
 
 ## 설계 문서를 구체화한 결정
 
-1. **C 코드는 이어서 실행, 파이썬 코드는 다시 실행.** `rare.wasm`은 함수를 부르는 순간 불러와 이어서 실행한다. 빠진 파이썬 이름에 닿으면 새 인스턴스를 `full.bin`으로 시작하고 그 호출을 처음부터 다시 한다. 그래서 진입 함수는 이전 호출이 남긴 상태에 기대면 안 되고, README에 적는다.
+1. **빠진 것에 닿으면 그 호출을 처음부터 다시 한다.** `runtime.wasm`과 `app.bin`에는 측정에서 실행된 것만 둔다. 뺀 C 블록에 닿으면 `unreachable`로, 뺀 파이썬 함수에 닿으면 `_wasm_pyshake.missing()`으로 멈추고, 새 인스턴스를 `full.wasm`과 `full.bin`으로 시작해 다시 실행한다. 진입 함수는 이전 호출의 상태에 기대면 안 된다.
 2. **빠진 이름을 찾는 방법.** 정적 분석은 코드에 적힌 이름은 모두 남긴다. 놓칠 수 있는 것은 실행 중에 만든 이름이다. 그래서 `getattr`, `hasattr`, 동적 import가 실패할 때, 그 이름이 뺀 이름의 블룸 필터(이름당 10비트)에 있으면 1번의 다시 실행을 일으킨다. 잘못 걸려도 결과는 맞다. `vars()`, `__dict__`, `dir()`, `globals()`로 훑는 코드는 이 방법으로 잡히지 않으므로 보고서에 위치를 적는다.
-3. **순환 GC는 첫 파일에서 빠진다.** 참조 카운트는 그대로 둔다. 순환 GC는 힙이 64MB를 넘을 때만 돌고, 그 뒤 기준은 살아남은 크기의 두 배다. 그러면 GC 코드는 측정에서 실행되지 않아 저절로 `rare.wasm`으로 간다. `gc.collect()`를 직접 부르면 늘 돈다.
-4. **C 이름 테이블을 줄이지 않는다.** 없는 이름은 조용히 `AttributeError`가 되어 원칙을 어긴다. 테이블만 참조하는 함수는 측정이 `rare.wasm`으로 옮긴다. 설계 문서의 "이름을 뺀다"를 이것으로 바꾼다.
+3. **GC 대신 메모리를 되돌린다.** 시작 직후의 메모리를 보관했다가 호출마다 되돌린다. 순환 참조가 쌓이지 않고 모든 호출이 같은 상태에서 시작한다. 해시 시드도 고정한다. GC는 한 호출 안에서 힙이 256MB를 넘을 때만 돌며, 측정되지 않으면 전체 빌드에만 남는다.
+4. **C 이름 테이블을 줄이지 않는다.** 없는 이름은 조용히 `AttributeError`가 되어 원칙을 어긴다. 테이블만 참조하는 함수는 측정이 내용을 비운다. 설계 문서의 "이름을 뺀다"를 이것으로 바꾼다.
 5. **입력은 `marshal`로 보낸다.** 인터프리터가 늘 가진 기능이라 `json` 모듈이 필요 없다. 결과는 `bytes`나 `str`이다.
 6. **독립 표본.** 전략의 `fuzz_one_input`에 `random.Random(seed).randbytes(8192)`를 주어 뽑는다. Hypothesis의 분포이며, 리스트는 짧은 쪽으로 치우친다(확인함).
 7. **유한한 입력은 전부 실행한다.** 인자를 `st.tuples`로 묶어 Hypothesis의 generate 단계로 뽑고, 멈춘 이유가 `nothing left to do`이면 모든 경우를 본 것이다(6.179.0에서 확인함. `fixed_dictionaries`는 키 순서까지 세므로 쓰지 않는다). 모든 인자의 조합이 `--exhaustive-limit`(기본 10,000) 이하면 전수로 측정하고 검사한다. 넘으면 인자마다 따로 전수를 시도해, 유한한 인자의 조합을 모두 돌면서 나머지 인자를 뽑는다.
-8. **속성 테스트와 퍼징은 같은 커버리지를 본다.** 신호는 둘이다. 일반 파이썬의 분기(`sys.monitoring`)와, 계측한 wasm에서 처음 불린 함수(`wasm-split --instrument` 프로필을 입력마다 비교). 둘 중 하나라도 새로 열면 그 입력을 남기고 변형의 씨앗으로 쓴다. 결과 비교(속성 테스트)도 이렇게 찾은 입력으로 한다. 확률 추정만은 커버리지로 고르지 않은 독립 표본으로 한다.
+8. **속성 테스트와 퍼징은 같은 커버리지를 본다.** 신호는 둘이다. 일반 파이썬의 분기(`sys.monitoring`)와, 계측한 wasm에서 처음 실행된 블록(Task 7의 `cov`). 둘 중 하나라도 새로 열면 그 입력을 남기고 변형의 씨앗으로 쓴다. 결과 비교(속성 테스트)도 이렇게 찾은 입력으로 한다. 확률 추정만은 커버리지로 고르지 않은 독립 표본으로 한다.
 
 ## Review Focus
 
@@ -57,7 +57,8 @@ src/wasm_pyshake/
   link.py          C 모듈 고르기, 링크
   runtime/main.c, hooks.c, python.js, node.js
   fuzz.py          커버리지 기반 입력 찾기
-  split.py         프로필, wasm-split
+  blocks.py        블록 계측과 제거
+  data.py          쓰지 않는 데이터 제거
   verify.py        비교, 확률 추정
   report.py        report.json, report.txt
   build.py         단계 연결과 반복
@@ -69,7 +70,7 @@ examples/space_shooter/   gh-space-shooter 어댑터
 
 ---
 
-### Task 1: 목록 없는 빌드의 크기 재기 (관문)
+### Task 1: 목록 없는 빌드의 크기 재기 (관문, 완료)
 
 버리는 실험이다. 코드는 스크래치 폴더에 두고 결과만 커밋한다.
 
@@ -266,8 +267,8 @@ def test_space_shooter_matches_python(format):   # compare.py의 기준으로 �
 - Consumes: `Sampler`, `encode`
 - Produces:
   - `Coverage(reached: set[str], unreached: set[str])`. 항목은 `"py:모듈:줄:방향"`이나 `"wasm:번호"`
-  - `explore(entry: Entry, seconds: float, seed: int, saved: list[dict], wasm_coverage: Callable[[bytes], set[str]] | None) -> tuple[list[dict], Coverage]`: 새 분기나 새 wasm 함수를 연 입력만. `wasm_coverage`는 Task 7이 준다
-  - `Outcome(result: bytes | str | None, error: str | None, rare: bool, full: bool)`
+  - `explore(entry: Entry, seconds: float, seed: int, saved: list[dict], wasm_coverage: Callable[[bytes], set[str]] | None) -> tuple[list[dict], Coverage]`: 새 분기나 새 wasm 블록을 연 입력만. `wasm_coverage`는 Task 7이 준다
+  - `Outcome(result: bytes | str | None, error: str | None, full: bool)`
   - `check(entry, run: Callable[[list[bytes]], list[Outcome]], inputs, compare) -> list[Failure]`; `Failure(kwargs: dict, reason: str)`
   - `upper_bound(failures: int, trials: int) -> float`: 95% 단측 Clopper-Pearson
   - `minimize(entry, failing: Callable[[dict], bool], kwargs: dict) -> dict`
@@ -276,8 +277,9 @@ def test_space_shooter_matches_python(format):   # compare.py의 기준으로 �
 - [ ] **Step 1: 실패하는 테스트**
 
 ```python
+def test_explore_tries_boundary_values():     # 정수 범위의 양 끝, 2**15, 2**30, 빈 값
 def test_explore_reaches_nested_branch():   # if a == 3: if len(b) > 5: 두 분기를 10초 안에
-def test_explore_keeps_input_that_only_opens_a_wasm_function():  # 가짜 wasm_coverage
+def test_explore_keeps_input_that_only_opens_a_wasm_block():  # 가짜 wasm_coverage
 def test_explore_uses_kept_inputs_as_seeds():   # 세 단계로 겹친 비교를 단계마다 이어서 연다
 def test_unreached_branches_are_listed():       # 닿을 수 없는 분기가 unreached에 있다
 def test_upper_bound_without_failures():
@@ -297,48 +299,56 @@ def test_corpus_round_trip():                           # float, bytes, 이모�
 
 ---
 
-### Task 7: 나누기와 되돌아가기
+### Task 7: 블록 제거와 되돌아가기
+
+[실험](../../experiments/2026-12-31-blocks.md)의 `cov.mjs`와 `reach2.py`가 출발점이다.
 
 **Files:**
-- Create: `src/wasm_pyshake/split.py`, `src/wasm_pyshake/runtime/hooks.c`
-- Modify: `src/wasm_pyshake/runtime/{main.c,python.js,node.js}`, `src/wasm_pyshake/recipes/cpython.py`
-- Test: `tests/test_split.py`(slow), `tests/js/fallback.test.js`
+- Create: `src/wasm_pyshake/{blocks,data}.py`, `src/wasm_pyshake/runtime/hooks.c`
+- Modify: `src/wasm_pyshake/shake.py`, `src/wasm_pyshake/runtime/{main.c,python.js,node.js}`, `src/wasm_pyshake/recipes/cpython.py`
+- Test: `tests/test_blocks.py`, `tests/test_data.py`, `tests/test_strip.py`(slow), `tests/js/fallback.test.js`
 
 **Interfaces:**
-- Consumes: `whole.wasm`, `bloom`, `Outcome`
+- Consumes: `whole.wasm`, `bloom`, `Outcome`, `Shaken`
 - Produces:
-  - `profile(whole: Path, inputs: list[bytes], jobs: int) -> Path`
-  - `WasmCoverage(whole: Path)`; `__call__(data: bytes) -> set[str]`: 이 입력에서 처음 불린 함수. 여러 프로세스로 나눠 돌린다
-  - `split(whole: Path, profile: Path, out: Path, mode: "safe" | "strip") -> Split`; `Split(moved: list[str])`
-  - `files` 객체: `{instantiate(imports), compileRare(), readFull(), names()}`
-  - C: `int pyshake_missing(PyObject *name)`: 필터에 있으면 JS로 예외를 던져 나간다.
+  - `instrument(wasm: bytes) -> bytes`: 두 번째 메모리 `cov`에 표시. `owners(wasm: bytes) -> list[int]`: 지점마다 함수 번호
+  - `strip_blocks(wasm: bytes, kept: bytes) -> bytes`
+  - `insure(owners, first: bytes, all: bytes, limit: int = 150) -> bytes`: 늦게 새 블록이 열린 함수와, 안 쓴 블록이 `limit`개 이하인 함수를 통째로 남긴 표시
+  - `strip_data(wasm: bytes, relocations) -> bytes`
+  - `empty_unused(entry, ran: set[tuple[str, str, int]]) -> Shaken`: 실행되지 않은 파이썬 함수를 비우고 다시 정리
+  - `WasmCoverage(whole: Path)`; `__call__(data: bytes) -> set[str]`: 이 입력이 처음 연 블록
+  - `files` 객체: `{instantiate(imports), app(), full(): Promise<{module, app}>, names()}`
+  - C: `int pyshake_missing(PyObject *name)`
 
-- [ ] **Step 1: 실패하는 테스트.** 예제는 `getattr(module, "han" + "dler_b")`, 그것을 `try/except AttributeError`와 `hasattr`로 감싼 것, `importlib.import_module("mod_" + name)`이다. 측정에는 이 경로에 닿지 않는 입력만 준다.
+- [ ] **Step 1: 실패하는 테스트**
 
 ```python
+@pytest.mark.parametrize("wat", CASES)  # if/else, loop, br_if, br_table, try/catch, 여러 값을 돌려주는 블록
+def test_strip_keeps_behaviour_of_measured_inputs(wat): ...
+def test_strip_traps_on_an_unmeasured_branch():
+def test_same_input_covers_the_same_blocks_in_two_processes():
+def test_data_keeps_pointer_packed_in_i64_and_pointer_before_a_table():
+def test_equal_functions_in_two_classes_are_told_apart():  # 두 NamedTuple의 _replace
+def test_unstarted_generator_counts_as_used():
 @pytest.mark.slow
-@pytest.mark.parametrize("case", ["getattr", "swallowed", "hasattr", "import"])
-def test_removed_python_name_reruns_with_full_code(case):  # 결과가 같고 outcome.full
-def test_wasm_coverage_reports_new_functions_once():        # math.erf를 처음 쓰는 입력에서만
-def test_unprofiled_c_function_loads_rare_and_continues(): # 결과가 같고 outcome.rare, not full
-def test_strip_mode_names_the_missing_function():          # 오류에 C 함수 또는 파이썬 이름
-def test_collector_is_not_in_the_first_file():             # "gc_collect_main" in split.moved
-def test_collector_bounds_memory():  # 순환 1MB를 500번 만들어도 메모리 256MB 미만
-def test_explicit_collect_works():   # gc.collect()가 약한 참조를 비운다
+@pytest.mark.parametrize("case", ["branch", "getattr", "swallowed", "hasattr", "import"])
+def test_missing_code_reruns_with_the_full_build(case):    # 결과가 같고 outcome.full
+def test_strip_mode_names_the_missing_function():
+def test_loops_do_not_pile_up():     # 순환 1MB를 만드는 호출 500번에도 메모리가 그대로
+def test_calls_do_not_see_each_other():  # 모듈 변수를 1씩 늘려 돌려주면 늘 1
 ```
 
 ```js
-test("a failed download of rare code is reported and retried", ...) // 첫 compileRare()가 던짐 → 파일을 말하는 오류, 다음 호출 성공
-test("a failed download of full code is reported and retried", ...)
+test("a failed download of the full build is reported and retried", ...)
 ```
 
 - [ ] **Step 2:** 실행 → 실패.
 - [ ] **Step 3:** 구현한다.
-  - 훅은 `builtin_getattr`, `builtin_hasattr`의 실패 경로와 `find_frozen`의 실패 경로 세 곳에만 넣는다. 다시 실행한 인스턴스에서는 필터를 비운다.
-  - `_Py_ScheduleGC`를 부르기 전에 `sbrk(0) - &__heap_base`가 기준(처음 64MB)을 넘는지 본다. 수집한 뒤 기준은 `max(64MB, 2 * mallinfo().uordblks)`.
-  - 예외로 멈춘 인스턴스는 버리고 다음 호출에서 새로 시작한다.
-  - strip 모드는 `wasm-split --placeholdermap`의 이름을 `names.json`에 쓰고, 오류가 날 때만 읽는다. `rare.wasm`과 `full.bin`은 만들지 않는다.
-- [ ] **Step 4:** 실행 → 통과. 커밋 `Split by use and fall back to the left-out code`.
+  - 훅은 `builtin_getattr`, `builtin_hasattr`, `find_frozen`의 실패 경로 세 곳에만 넣는다. 전체 빌드에서는 필터를 비운다.
+  - 데이터는 `--emit-relocs`의 재배치 정보로 참조를 찾는다. 상수로 어림하지 않는다.
+  - 파이썬 함수는 모듈, 함수 이름, 줄 번호로 맞추고, 제너레이터와 코루틴은 늘 남긴다. 기록은 인터프리터 시작부터 한다.
+  - 완전 제거 모드는 함수 이름을 `names.json`에 쓰고 오류가 날 때만 읽는다. 전체 빌드는 만들지 않는다.
+- [ ] **Step 4:** 실행 → 통과. 커밋 `Leave out unexecuted blocks and rerun with the full build`.
 
 ---
 
@@ -355,7 +365,7 @@ test("a failed download of full code is reported and retried", ...)
 - [ ] **Step 1: 실패하는 테스트.** 빌드 단계는 가짜로 바꿔 반복만 시험한다.
 
 ```python
-def test_input_that_needed_rare_code_joins_next_profile():
+def test_input_that_needed_the_full_build_joins_next_measurement():
 def test_guided_inputs_are_compared_but_not_counted():  # 비교는 하고, 확률의 n에는 넣지 않는다
 def test_each_round_draws_new_samples():        # 확률은 되살린 뒤의 새 표본으로만 계산
 def test_wrong_result_fails_the_build():        # 종료 코드 1, 최소화한 입력이 corpus에 남는다
@@ -365,7 +375,7 @@ def test_report_has_sizes_bound_and_warning():  # gzip 크기, 상한, 커버리
 ```
 
 - [ ] **Step 2:** `uv run pytest tests/test_build.py tests/test_report.py -v` → 실패.
-- [ ] **Step 3:** 구현한다. 입력이 유한하면 전수를 측정하고 전수를 검사하며, 한 바퀴로 끝난다. 아니면 한 바퀴는 측정(저장한 입력 + `covering` 결과 + `explore` 결과 + 독립 표본) → 나누기 → `explore`가 새 시드로 찾은 입력과 새 시드의 독립 표본으로 검사다. 확률은 독립 표본으로만 센다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 다시 나누기만 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
+- [ ] **Step 3:** 구현한다. 입력이 유한하면 전수를 측정하고 전수를 검사하며, 한 바퀴로 끝난다. 아니면 한 바퀴는 측정(저장한 입력 + `covering` 결과 + `explore` 결과 + 독립 표본) → 제거 → `explore`가 새 시드로 찾은 입력과 새 시드의 독립 표본으로 검사다. 확률은 독립 표본으로만 센다. 추가 파일이 필요했던 입력을 저장하고, 없거나 `--rounds`에 닿으면 끝낸다. 되살리는 데는 다시 링크하지 않고 제거만 다시 한다. 파이썬 이름이 필요했던 입력은 그 이름을 정리의 시작점에 더해 번들도 다시 만든다.
 - [ ] **Step 4:** 실행 → 통과. `examples/hello`를 실제로 빌드해 끝까지 도는지 본다.
 - [ ] **Step 5:** README에 사용법, 두 모드, 제한(상태에 기대지 않는 진입 함수, JS 정수, 반사 코드, `None`이 되는 docstring, 증명이 아님)을 적는다. CI는 빠른 테스트만 돌린다. 커밋 `Add the build command and its report`.
 

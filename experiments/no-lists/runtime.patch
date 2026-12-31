@@ -91,8 +91,18 @@
      if "--why" in sys.argv:
          for name, reason in sorted(shaker.reasons.items()):
 --- a/web/runtime/main.c	2026-12-30 23:12:05.806481481 +0000
-+++ b/web/runtime/main.c	2026-12-30 23:50:23.844967765 +0000
-@@ -93,6 +93,9 @@
++++ b/web/runtime/main.c	2026-12-31 00:37:18.210966905 +0000
+@@ -82,6 +82,9 @@
+     PyConfig config;
+     PyConfig_InitIsolatedConfig(&config);
+     config.site_import = 0;
++    /* The same start every time, so that measuring it once is enough. */
++    config.use_hash_seed = 1;
++    config.hash_seed = 0;
+     config.write_bytecode = 0;
+     config.install_signal_handlers = 0;
+     config.pathconfig_warnings = 0;
+@@ -93,6 +96,9 @@
          return 1;
      }
  
@@ -103,7 +113,7 @@
      if (module) {
          render = PyObject_GetAttrString(module, "render_request");
 --- a/web/runtime/prepare.py	2026-12-30 23:12:05.806481481 +0000
-+++ b/web/runtime/prepare.py	2026-12-30 23:52:43.888892002 +0000
++++ b/web/runtime/prepare.py	2026-12-31 00:41:32.898638547 +0000
 @@ -12,12 +12,14 @@
  code, as audit.mjs needs.
  """
@@ -155,7 +165,7 @@
 -    edit("python/Objects/unicodectype.c", str.replace, "code >= 0x110000", "code >= 256")
 -    edit("python/Modules/_io/_iomodule.c", drop_file_types)
 +    # Look for reference loops only once the heap is large.
-+    edit("python/Python/gc.c", lambda t: re.sub(r"(\n_Py_ScheduleGC\(PyThreadState \*tstate\)\n\{)", r"\n#include <unistd.h>\1\n    if ((uintptr_t)sbrk(0) < (64u << 20)) { return; }", t).replace("\nvoid\n\n#include <unistd.h>", "\n#include <unistd.h>\nvoid", 1))
++    edit("python/Python/gc.c", lambda t: re.sub(r"(\n_Py_ScheduleGC\(PyThreadState \*tstate\)\n\{)", r"\n#include <unistd.h>\1\n    if ((uintptr_t)sbrk(0) < (256u << 20)) { return; }", t).replace("\nvoid\n\n#include <unistd.h>", "\n#include <unistd.h>\nvoid", 1))
 +    if "CCUTS" in ON:
 +        edit("python/Python/pystate.c", drop_initial_state)
 +    if "UNICODE" in ON:

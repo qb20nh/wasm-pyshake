@@ -20,7 +20,12 @@ print('blocks',len(addrs),'largest',sorted(((ends[i]-a,starts[a][1][-60:]) for i
 live=set();stack=[]
 for l in open('consts.txt'):
     v=int(l)
-    if 0x400<=v<END: stack.append(block(v))
+    if 0x400-128<=v<END:
+        # Code can point before the start of a table, such as table[-1].
+        first=block(v) or 0; j=first
+        while j<len(addrs) and addrs[j]<=v+(0 if starts[addrs[first]][1]=='<string>' and j==first else 128):
+            if starts[addrs[j]][1]!='<string>' or j==first: stack.append(j)
+            j+=1
 while stack:
     i=stack.pop()
     if i is None or i in live: continue
