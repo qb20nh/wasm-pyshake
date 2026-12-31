@@ -27,6 +27,8 @@ for argument in sys.argv[1:]:
 arguments = [a for a in arguments if not (a.startswith(("-I", "-isystem")) and "/include/python3." in a)]
 # There are no threads, and what they need is not supported.
 arguments = [a for a in arguments if a != "-pthread"]
+# Nor is there a shared library, whose code has to work at any address.
+arguments = [a for a in arguments if a not in ("-fPIC", "-fpic")]
 # These are for the Python that runs Meson. The sizes of types are other ones here.
 arguments = [a for a in arguments if not a.endswith("site-packages/numpy/_core/include")]
 # Two packages can have modules with the same name, which start with a function of that name.

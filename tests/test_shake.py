@@ -733,3 +733,25 @@ def test_looking_at_an_object_does_not_keep_its_methods():
         def run(x): return A().a
     """)
     assert "unused" not in text(result)
+
+
+def test_classes_that_are_only_found_as_subclasses_stay():
+    result = assert_same("""
+        import base
+        import shapes
+        from hypothesis import strategies as st
+        TEXT = st.text()
+        def run(x): return sorted(item.__name__ for item in base.subclasses())
+        def other(): return shapes.Square
+    """, 1, base="""
+        class Base: pass
+        def subclasses(): return Base.__subclasses__()
+    """, shapes="""
+        import base, extra
+        class Square(base.Base): pass
+        def unused(): return extra
+    """, extra="""
+        from base import Base
+        class Circle(Base): pass
+    """)
+    assert "hypothesis" not in text(result)

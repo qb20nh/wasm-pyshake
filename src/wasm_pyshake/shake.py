@@ -318,6 +318,12 @@ def c_members(c_modules: Set[str]) -> set[str]:
     return names
 
 
+def describes_inputs(item: ast.Import | ast.ImportFrom) -> bool:
+    """Whether this import is only for the build, which has no such module."""
+    name = item.module if isinstance(item, ast.ImportFrom) else item.names[0].name
+    return (name or "").split(".")[0] in ("hypothesis", "wasm_pyshake")
+
+
 def looks_through_class(node: ast.AST) -> bool:
     """Such as ``vars(cls)``, ``cls.__dict__`` or ``dir(x)``.
 
@@ -489,6 +495,8 @@ class Shaker:
         self.c_members = c_members(frozenset(c_modules))
         # Whether the program looks through the members of its classes.
         self.looks_through = False
+        # Whether it looks for all classes that are based on another one.
+        self.looks_for_classes = False
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -552,6 +560,8 @@ class Shaker:
             self.use_name(module, wanted)
         if name in self.passed:
             self._use_passed(module)
+        if self.looks_for_classes:
+            self._keep_classes(module)
 
     def use_name(self, module: Module, name: str) -> None:
         self.use_module(module.name)
@@ -600,6 +610,16 @@ class Shaker:
             self.live.add(id(item))
             self.queue.append((item, module, {}))
 
+    def _keep_classes(self, module: Module) -> None:
+        """Keep every class of a module that has a base, and all imports, as those load more."""
+        if is_standard(module.name):
+            return
+        for items in list(module.scope.values()):
+            for item in items:
+                loads = isinstance(item, (ast.Import, ast.ImportFrom)) and not describes_inputs(item)
+                if loads or (isinstance(item, ast.ClassDef) and item.bases):
+                    self._keep(item, module)
+
     def _keep_members(self) -> None:
         """Keep all methods of the program and its packages, as any name can be looked for."""
         if self.looks_through:
@@ -618,6 +638,10 @@ class Shaker:
             return
         if looks_through_class(node):
             self._keep_members()
+        if isinstance(node, ast.Attribute) and node.attr == "__subclasses__" and not self.looks_for_classes:
+            self.looks_for_classes = True
+            for name in sorted(self.live_modules):
+                self._keep_classes(self.modules[name])
         match node:
             case ast.Attribute(attr=name, ctx=ast.Load()):
                 self.reads.add(name)
