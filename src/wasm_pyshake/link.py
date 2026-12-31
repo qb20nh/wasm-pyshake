@@ -45,6 +45,7 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         archives += recipe.compile(toolchain, include)
     archives += cpython.libraries(interpreter)
     table = module_table(modules)
+    code = [RUNTIME / "main.c", RUNTIME / "system.c"]
     flags = [
         "-O3", *COMMON, "-lm", "--profiling-funcs",
         "-sMODULARIZE", "-sEXPORT_ES6", "-sENVIRONMENT=web,worker,node", "-sFILESYSTEM=0",
@@ -63,7 +64,7 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
             toolchain.run(
                 "emcc", *flags, f"-sSTACK_SIZE={stack}",
                 "-Wl,--emit-relocs", f"-Wl,-Map={target / 'whole.map'}",
-                *(f"-I{path}" for path in include), RUNTIME / "main.c", folder / "table.c", *archives,
+                *(f"-I{path}" for path in include), *code, folder / "table.c", *archives,
                 "-o", target / "runtime.mjs", log=f"link-{target.name}",
             )  # fmt: skip
 
@@ -82,5 +83,5 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         shutil.rmtree(folder / "moved")
 
     # The folders of the archives are named after what is in them.
-    key = [*flags, f"{STACK} {MOVE}", table, (RUNTIME / "main.c").read_bytes(), *map(str, archives)]
+    key = [*flags, f"{STACK} {MOVE}", table, *(path.read_bytes() for path in code), *map(str, archives)]
     return toolchain.cached("whole", key, build)

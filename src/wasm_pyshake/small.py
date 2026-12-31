@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Iterable
@@ -59,6 +60,8 @@ class SmallBuild:
         self.first: list[int] = []
         self.shaken: Shaken = whole.shaken
         self.exact = exact
+        # The Python code that each input was marked with.
+        self.marked: dict[int, bytes] = {}
         # What all measurements start from.
         self.source = "whole.wasm"
         if exact:
@@ -189,7 +192,11 @@ class SmallBuild:
             self.first = [min(pair) for pair in zip(self.first, first, strict=True)]
         else:
             self.first = self.first or first
+        self.marked |= dict.fromkeys(numbers, self._digest())
         return dict(zip(numbers, found.outcomes, strict=True))
+
+    def _digest(self) -> bytes:
+        return hashlib.sha256((self.folder / "app.bin").read_bytes()).digest()
 
     def write(self, insurance: int = 10, mode: str = "safe") -> None:
         """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode.
@@ -198,6 +205,11 @@ class SmallBuild:
             insurance: how much code that did not run to keep, if this is not an exact build
             mode: ``safe`` or ``strip``
         """
+        if self.exact:
+            # Other Python code gives other addresses, and those can lead to other C code.
+            now = self._digest()
+            if old := [i for i, digest in sorted(self.marked.items()) if digest != now]:
+                self._mark(old)
         early = bytes(call < len(self.inputs) / 2 for call in self.first)
         ran = bytes(call != NEVER for call in self.first)
         folder = self.folder

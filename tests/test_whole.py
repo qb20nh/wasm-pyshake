@@ -54,3 +54,40 @@ def test_exception_reaches_javascript_and_next_call_works(hello):
         out, ("whole.wasm", "app.bin"), [{"name": "bad", "times": 1}, {"name": "a", "times": 2}], jobs=1
     ).outcomes
     assert (bad.error, good.result) == ("ValueError: bad name", "aa")
+
+
+def test_every_module_that_the_full_build_can_import_starts(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("imports")
+    (folder / "imports_app.py").write_text("import importlib\ndef run(name): return importlib.import_module(name).__name__\n")
+    build_whole(toolchain, Entry("imports_app", "run", None, {}), [folder], [], folder / "out")
+    names = ["zipimport", "pkgutil", "importlib.resources", "importlib.metadata", "sysconfig", "inspect", "logging",
+             "unittest", "tempfile", "zoneinfo", "email", "html.parser", "urllib.parse", "xml.etree.ElementTree",
+             "statistics", "fractions", "difflib", "textwrap", "string", "pprint", "copy", "argparse", "shutil"]  # fmt: skip
+    found = run(folder / "out", ("whole.wasm", "full.bin"), [{"name": name} for name in names]).outcomes
+    assert {name: item.error for name, item in zip(names, found) if item.result != name} == {}
+
+
+def test_there_are_no_files(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("files")
+    (folder / "files_app.py").write_text('''
+import io, os, pathlib, sys
+def attempt(make):
+    try: return repr(make())
+    except OSError as error: return type(error).__name__
+def run(x):
+    path = "/tmp/a"
+    return "\\n".join(map(attempt, [
+        lambda: os.path.exists(path), lambda: os.path.isfile(__file__) if "__file__" in globals() else False,
+        lambda: os.access(path, os.R_OK), lambda: pathlib.Path(path).is_dir(), lambda: open(path), lambda: open(path, "w"),
+        lambda: os.stat(path), lambda: os.lstat(path), lambda: os.mkdir(path), lambda: os.listdir("/tmp"), lambda: os.unlink(path),
+        lambda: os.rename(path, path), lambda: os.readlink(path), lambda: os.path.realpath(path), lambda: os.getcwd(),
+        lambda: os.fstat(5), lambda: os.isatty(5), lambda: sys.stdout,
+    ]))
+''')
+    build_whole(toolchain, Entry("files_app", "run", None, {}), [folder], [], folder / "out")
+    (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
+    missing = "FileNotFoundError"
+    assert (found.result or found.error).splitlines() == [
+        "False", "False", "False", "False", missing, missing, missing, missing, missing, missing, missing,
+        missing, missing, "'/tmp/a'", "'/'", "OSError", "False", "None",
+    ]  # fmt: skip

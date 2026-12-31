@@ -44,6 +44,12 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
                 packages.add(name)
         if "importlib._bootstrap" in sources:
             sources[IMPORTLIB] = sources["importlib._bootstrap"]
+            # Python was built without this name for the module.
+            sources["zipimport"] = sources["zipimport"].replace(
+                "_frozen_importlib_external", "importlib._bootstrap_external"
+            )
+            # How Python was built is not known, and has no use here.
+            sources["_sysconfigdata__emscripten_wasm32-emscripten"] = "build_time_vars = {}"
     return sources, packages
 
 
