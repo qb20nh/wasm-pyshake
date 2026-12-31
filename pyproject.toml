@@ -1,0 +1,23 @@
+[project]
+name = "wasm-pyshake"
+version = "0.1.0"
+description = "Build a small WebAssembly file from a Python program, leaving out all code it does not use"
+readme = "README.md"
+# The bundled bytecode only runs on the same minor version of Python.
+requires-python = "==3.14.*"
+dependencies = ["hypothesis>=6.179"]
+
+[project.scripts]
+wasm-pyshake = "wasm_pyshake.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=9"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow'"
+markers = ["slow: builds WebAssembly; run with -m slow and WASM_PYSHAKE_WORK set"]

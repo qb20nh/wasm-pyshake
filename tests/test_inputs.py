@@ -1,0 +1,66 @@
+from itertools import islice, product
+from pathlib import Path
+
+import pytest
+from hypothesis import strategies as st
+
+from wasm_pyshake.entry import Entry
+from wasm_pyshake.inputs import Sampler, decode, encode
+
+
+def sampler(**strategies):
+    return Sampler(Entry("m", "f", lambda **_: None, strategies))
+
+
+def test_independent_samples_repeat_for_a_seed_and_differ_between_seeds():
+    def take(seed):
+        return list(islice(sampler(x=st.integers(), s=st.text()).independent(seed), 20))
+
+    assert take(1) == take(1) != take(2)
+
+
+def test_from_bytes_gives_none_when_the_bytes_make_no_input():
+    s = sampler(x=st.integers().filter(lambda x: False))
+    assert s.from_bytes(bytes(100)) is None
+
+
+@pytest.mark.parametrize(
+    "strategies, count",
+    [
+        ({"f": st.sampled_from("abc"), "n": st.integers(0, 4)}, 15),
+        ({"x": st.none() | st.integers(0, 99), "b": st.booleans()}, 202),
+        ({"x": st.lists(st.integers(0, 3), max_size=3)}, 85),
+        ({"x": st.integers(0, 99).filter(lambda x: x % 2 == 0)}, 50),
+        ({"x": st.integers(0, 9) | st.integers(5, 14)}, 15),
+        ({"x": st.sampled_from([1, 1.0, True])}, 3),
+        ({}, 1),
+    ],
+)
+def test_exhaustive_lists_every_input_once(strategies, count):
+    found = sampler(**strategies).exhaustive(1000)
+    assert len(found) == len({encode(item) for item in found}) == count
+
+
+def test_exhaustive_gives_up_on_unbounded_or_large_input():
+    assert sampler(x=st.integers()).exhaustive(1000) is None
+    assert sampler(x=st.integers(0, 1000)).exhaustive(1000) is None
+    assert len(sampler(x=st.integers(0, 999)).exhaustive(1000)) == 1000
+
+
+def test_covering_has_every_combination_of_finite_arguments():
+    found = sampler(f=st.sampled_from("abc"), s=st.sampled_from("xyz"), t=st.text()).covering(100, 1)
+    assert {(i["f"], i["s"]) for i in found} == set(product("abc", "xyz"))
+    assert all(isinstance(i["t"], str) for i in found)
+
+
+def test_encode_round_trip():
+    value = {"a": [None, True, 2**70, -1, 1.5, "한😀\ud800", b"\0"], "b": {"c": (1, 2)}}
+    assert decode(encode(value)) == value
+
+
+@pytest.mark.parametrize("value", [Path("a"), {1}, [object()], {"k": 1j}])
+def test_encode_rejects_what_javascript_cannot_send(value):
+    name = {Path: "Path", set: "set", list: "object", dict: "complex"}
+    expected = "Path" if isinstance(value, Path) else name[type(value)]
+    with pytest.raises(TypeError, match=expected):
+        encode({"x": value})
