@@ -99,11 +99,13 @@ def run(
         functions: whether to note the Python functions and lines that run
     """
     jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
+    # Some calls take much longer than others, so nobody gets too many at once.
+    count = min(len(inputs), jobs * 4) if jobs > 1 and len(inputs) >= jobs * 8 else jobs
 
     def part(number: int) -> tuple[list[Outcome], bytes, str, bytes]:
         with tempfile.TemporaryDirectory() as temporary:
             paths = {name: str(Path(temporary, name)) for name in ("inputs", "outputs", "cover", "functions", "used")}
-            calls = [encode(kwargs) for kwargs in inputs[number::jobs]]
+            calls = [encode(kwargs) for kwargs in inputs[number::count]]
             Path(paths["inputs"]).write_bytes(
                 b"".join(len(call).to_bytes(4, "little") + call for call in calls)
             )
@@ -127,7 +129,7 @@ def run(
             )
 
     with ThreadPoolExecutor(jobs) as pool:
-        parts = list(pool.map(part, range(jobs)))
+        parts = list(pool.map(part, range(count)))
     outcomes = [Outcome()] * len(inputs)
     first: list[int] = []
     ran: set[tuple[str, str, int]] = set()
@@ -136,10 +138,10 @@ def run(
     notes = b""
     for number, (own, marks, text, bytes_used) in enumerate(parts):
         notes = bytes(map(max, notes, bytes_used)) if notes and bytes_used else notes or bytes_used
-        outcomes[number::jobs] = own
+        outcomes[number::count] = own
         # Turn the numbers of calls in this part into numbers in ``inputs``.
         mine = [
-            NEVER if call == NEVER else number + call * jobs for call in memoryview(marks).cast("I")
+            NEVER if call == NEVER else number + call * count for call in memoryview(marks).cast("I")
         ]
         if mine and first:
             first = [min(pair) for pair in zip(first, mine, strict=True)]
