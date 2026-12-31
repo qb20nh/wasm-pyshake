@@ -18,10 +18,14 @@ def stdlib():
     return read_sources([Path(sysconfig.get_path("stdlib"))])
 
 
+def packages_in(names) -> set[str]:
+    return {name.rpartition(".")[0] for name in names if "." in name}
+
+
 def shaken(source: str, name: str = "run", **others: str) -> Shaken:
     sources, packages = stdlib()
     extra = {"app": dedent(source), **{key: dedent(text) for key, text in others.items()}}
-    return shake([("app", name)], sources | extra, packages, host_c_modules())
+    return shake([("app", name)], sources | extra, packages | packages_in(extra), host_c_modules())
 
 
 def python(code: str) -> str:
@@ -58,7 +62,7 @@ print("\\n".join(results))
 def outcomes(sources: dict[str, str], arguments: list) -> list[str]:
     # json keeps lone surrogates, which a command line cannot carry.
     head = f"import json\nsources = json.loads({json.dumps(json.dumps(sources))})\n"
-    head += f"packages = ()\narguments = json.loads({json.dumps(json.dumps(arguments))})\n"
+    head += f"packages = {sorted(packages_in(sources))}\narguments = json.loads({json.dumps(json.dumps(arguments))})\n"
     return python(head + CALL).splitlines()
 
 

@@ -640,3 +640,54 @@ def test_a_decorated_function_is_named_with_the_line_that_python_gives_it():
     result = shake([("app", "run")], sources | {"app": source}, packages, host_c_modules(),
                    ran={("app", "run", 7)}, named=True)  # fmt: skip
     assert f"app\\thelper\\t{line}" in ast.unparse(result.modules["app"])
+
+
+@pytest.mark.parametrize("use", [
+    "from pack import fence, other", "from pack import *\n        fence, other", "import pack; fence, other = pack.fence, pack.other",
+])  # fmt: skip
+def test_a_name_of_a_package_can_hide_its_module(use):
+    assert_same(f"""
+        {use}
+        def run(x): return fence(x), other.VALUE
+    """, 1, **{  # fmt: skip
+        "pack": "from .fence import fence\nfrom . import other\ndef unused(): return 1",
+        "pack.fence": "def fence(x): return x + 1", "pack.other": "VALUE = 3",
+    })
+
+
+def test_names_that_are_read_through_globals_stay():
+    assert_same("""
+        FIRST = "a"
+        SECOND = "b"
+        def run(x): return "".join(globals()[name] for name in ("FIRST", "SECOND"))
+    """, 1)
+
+
+def test_future_statements_find_their_module():
+    result = shaken("""
+        from __future__ import annotations
+        import typing
+        class A:
+            x: int
+        def run(x): return typing.get_type_hints(A)
+    """)
+    assert "annotations = " in ast.unparse(result.modules["__future__"])
+
+
+def test_functions_that_a_module_touches_while_it_loads_stay_functions():
+    result = without_lines("""
+        def one(): return 1
+        def two(): return 2
+        def three(): return 3
+        def four(): return 4
+        class A:
+            def five(self): return 5
+            six = staticmethod(five)
+        one.note = "a"
+        USED = staticmethod(two), three.__name__, [four]
+        def run(x): return one.note, USED, A
+    """, {12})
+    code = text(result)
+    assert "four, = __stand_ins__(1)" in code
+    for name in ("one", "two", "three", "five"):
+        assert f"def {name}(" in code

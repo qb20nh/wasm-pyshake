@@ -165,6 +165,7 @@ def empty_unused(
 ) -> None:
     """Take out the body of every function and branch that did not run."""
     functions = [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
+    touched = names_touched(tree)
     for node in functions:
         line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
         # Making a generator or a coroutine does not count as running it.
@@ -174,10 +175,27 @@ def empty_unused(
         stays = starts_later or getattr(node, "stays", False)
         if (module, node.name, line) not in ran and not stays:
             node.body = [left_out(node, module, node.name, line, named)]
-            if not node.decorator_list:
+            if not node.decorator_list and node.name not in touched:
                 node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
             empty_branches(node, module, lines, named)
+
+
+def names_touched(tree: ast.Module) -> set[str]:
+    """Names of what a module looks into while it loads.
+
+    Such as ``f.__doc__ = ...`` and ``staticmethod(f)``. Nothing can stand for that.
+    """
+    names = set()
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, SCOPES):
+            continue
+        found = [node.value] if isinstance(node, ast.Attribute) else node.args if isinstance(node, ast.Call) else []
+        names |= {item.id for item in found if isinstance(item, ast.Name)}
+        stack += ast.iter_child_nodes(node)
+    return names
 
 
 def left_out(at: ast.stmt, module: str, name: str, line: int, named: bool) -> ast.stmt:
@@ -461,6 +479,10 @@ class Shaker:
         self.reasons[name] = self.current
         for item in module.always:
             self._keep(item, module)
+        if self.modules.options.annotations and any(
+            isinstance(item, ast.ImportFrom) and item.module == "__future__" for item in module.tree.body
+        ):
+            self.use_name(self.modules["__future__"], "annotations")
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -575,6 +597,10 @@ class Shaker:
                 for name in re.findall(pattern, node.value):
                     self.use_attribute(name)
             self.pass_module(node.value)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "globals" and not node.args:
+            # Any name can be read from what this gives.
+            for name in list(module.scope):
+                self.use_name(module, name)
         elif isinstance(node, ast.keyword) and node.arg:
             self.use_attribute(node.arg)
         elif isinstance(node, ast.MatchClass):
@@ -614,29 +640,54 @@ class Shaker:
                 # Such as ``path`` in ``os``, which is really ``posixpath``.
                 if target := self._imported_module(self.modules[parent], node.attr):
                     return target
+                if self._hides(parent, node.attr, module):
+                    return None
             if parent and f"{parent}.{node.attr}" in self.modules:
                 return f"{parent}.{node.attr}"
         return None
 
-    def _imported_module(self, module: Module, name: str) -> str | None:
+    def _imported_module(self, module: Module, name: str, seen: Set[str] = frozenset()) -> str | None:
         """The module that a name at the top of ``module`` always stands for."""
+        if module.name in seen:
+            return None
+        seen = seen | {module.name}
+        if name not in module.scope:
+            stars = [star for star in module.stars if star in self.modules]
+            targets = {self._imported_module(self.modules[star], name, seen) for star in stars}
+            return targets.pop() if len(targets) == 1 else None
         items = [item for item in module.scope.get(name, []) if not subject(item)]
         targets = {
-            self._import_target(item, module)
+            self._import_target(item, module, seen)
             for item in items
             if isinstance(item, (ast.Import, ast.ImportFrom))
         }
         return targets.pop() if len(items) == len(targets) == 1 else None
 
-    def _import_target(self, item, module: Module) -> str | None:
+    def _import_target(self, item, module: Module, seen: Set[str] = frozenset()) -> str | None:
         (alias,) = item.names
         if isinstance(item, ast.Import):
             name = alias.name if alias.asname else alias.name.split(".")[0]
         else:
-            name = f"{absolute_name(module, item)}.{alias.name}"
+            source = absolute_name(module, item)
+            if self._hides(source, alias.name, module):
+                return self._imported_module(self.modules[source], alias.name, seen)
+            name = f"{source}.{alias.name}"
             if name not in self.modules and MODULE_ALIASES.get(name) is None:
                 return None
         return MODULE_ALIASES.get(name, name)
+
+    def _hides(self, package: str, name: str, user: Module) -> bool:
+        """Whether a package has something else with the name of one of its modules.
+
+        Such as ``from .parse import parse``. Then ``from package import parse`` gives that.
+        """
+        if package == user.name or package not in self.modules or f"{package}.{name}" not in self.modules:
+            return False
+        return any(
+            not isinstance(item, ast.ImportFrom)
+            or absolute_name(self.modules[package], item) != package
+            for item in self.modules[package].scope.get(name, [])
+        )
 
     def _visit_import(self, item, module: Module) -> None:
         (alias,) = item.names
@@ -650,8 +701,9 @@ class Shaker:
             return
         if not is_standard(module.name) and alias.name in ANNOTATION_READERS:
             self.reads.add(alias.name)
-        if f"{source}.{alias.name}" in self.modules:
-            self.use_module(f"{source}.{alias.name}")
+        inner = f"{source}.{alias.name}"
+        if inner in self.modules and not self._hides(source, alias.name, module):
+            self.use_module(inner)
         elif source in self.modules:
             self.use_name(self.modules[source], alias.name)
         else:
