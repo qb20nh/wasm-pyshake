@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -51,6 +52,21 @@ def expected(entry: Entry, kwargs: dict) -> Outcome:
         kind = type(result).__qualname__
         return Outcome(error=f"TypeError: {entry.name}() must return bytes or str, not {kind}")
     return Outcome(result)
+
+
+_shared: Entry | None = None
+
+
+def _expected_shared(kwargs: dict) -> Outcome:
+    return expected(_shared, kwargs)
+
+
+def expected_all(entry: Entry, inputs: list[dict]) -> list[Outcome]:
+    """The outcomes in ordinary Python, worked out in several processes."""
+    global _shared
+    _shared = entry  # A forked process has it, whatever it is.
+    with multiprocessing.get_context("fork").Pool(os.cpu_count()) as pool:
+        return pool.map(_expected_shared, inputs, chunksize=1)
 
 
 @dataclass

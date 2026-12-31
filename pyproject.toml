@@ -27,3 +27,4 @@ build-backend = "hatchling.build"
 testpaths = ["tests"]
 addopts = "-m 'not slow' -n auto"
 markers = ["slow: builds WebAssembly; run with -m slow and WASM_PYSHAKE_WORK set"]
+filterwarnings = ["ignore:This process .* is multi-threaded:DeprecationWarning"]

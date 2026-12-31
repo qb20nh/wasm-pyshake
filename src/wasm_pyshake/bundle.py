@@ -17,15 +17,20 @@ from wasm_pyshake.shake import IMPORTLIB
 IGNORED = {"test", "idlelib", "site-packages", "lib-dynload", "turtledemo", "ensurepip", "config"}
 
 
-def read_sources(folders: list[Path]) -> tuple[dict[str, str], set[str]]:
+def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str], set[str]]:
     """The text of every module below ``folders``, and which ones are packages.
 
-    A module in a later folder replaces one with the same name.
+    A module in a later folder replaces one with the same name. A folder can come
+    with the name of the only package or module to read from it.
     """
     sources: dict[str, str] = {}
     packages: set[str] = set()
-    for folder in folders:
-        for path in sorted(folder.rglob("*.py")):
+    for item in folders:
+        folder, only = item if isinstance(item, tuple) else (item, None)
+        paths = folder.rglob("*.py")
+        if only:
+            paths = [*folder.glob(f"{only}.py"), *(folder / only).rglob("*.py")]
+        for path in sorted(paths):
             parts = path.relative_to(folder).with_suffix("").parts
             if parts[0] in IGNORED or not all(part.isidentifier() for part in parts):
                 continue

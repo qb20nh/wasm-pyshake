@@ -146,6 +146,9 @@ class SmallBuild:
             self._optimise("whole.wasm", "full.wasm")
             (folder / "full.wasm").write_bytes(without_notes((folder / "full.wasm").read_bytes()))
 
+    def run(self, inputs: list[dict], full: bool) -> list[Outcome]:
+        return run(self.folder, SMALL, inputs, full=FULL if full else None).outcomes
+
     def _optimise(self, source: str, target: str, *level: str) -> None:
         paths = [self.folder / source, "-o", self.folder / target]
         self.toolchain.run("wasm-opt", *OPTIMISE, *level, *paths, log="wasm-opt")

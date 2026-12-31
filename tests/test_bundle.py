@@ -61,3 +61,11 @@ def test_read_sources_names_modules_and_prefers_later_folders(tmp_path):
     sources, packages = read_sources([tmp_path / "one", tmp_path / "two"])
     assert sources == {"a": "3", "p": "", "p.c": "2"}
     assert packages == {"p"}
+
+
+def test_read_sources_can_take_one_package_only(tmp_path):
+    for name in ["wanted/__init__.py", "wanted/a.py", "other/__init__.py", "single.py"]:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("")
+    assert set(read_sources([(tmp_path, "wanted")])[0]) == {"wanted", "wanted.a"}
+    assert set(read_sources([(tmp_path, "single")])[0]) == {"single"}

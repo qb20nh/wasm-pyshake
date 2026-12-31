@@ -1,0 +1,92 @@
+"""The command line."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from wasm_pyshake.build import Settings, improve
+from wasm_pyshake.entry import load_entry
+from wasm_pyshake.inputs import Sampler
+from wasm_pyshake.link import RUNTIME
+from wasm_pyshake.recipes import pillow
+from wasm_pyshake.report import FALLBACK, FIRST, write_report
+from wasm_pyshake.small import SmallBuild
+from wasm_pyshake.toolchain import Toolchain
+from wasm_pyshake.verify import Corpus, check_deterministic
+from wasm_pyshake.whole import build_whole, package_folder
+
+RECIPES = {recipe.name: recipe for recipe in [pillow.RECIPE]}
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(prog="wasm-pyshake", description=__doc__)
+    commands = result.add_subparsers(required=True)
+    build = commands.add_parser("build", help="build a program for WebAssembly")
+    build.set_defaults(run=run_build)
+    build.add_argument("entry", metavar="MODULE:FUNCTION", help="a function with an @entry decorator")
+    build.add_argument("--path", type=Path, action="append", default=[], help="a folder with the program's modules")
+    build.add_argument("--package", action="append", default=[], help="an installed package that it uses, by import name")
+    build.add_argument("--out", type=Path, default=Path("dist"), help="where to put the result")
+    build.add_argument("--mode", choices=["safe", "strip"], default="safe", help="safe: also write a full build, for calls that need more. strip: such calls fail")
+    build.add_argument("--fuzz-seconds", type=float, default=60, help="how long to look for inputs in each round")
+    build.add_argument("--samples", type=int, default=300, help="how many random inputs to check in each round")
+    build.add_argument("--rounds", type=int, default=5, help="how often to build again for inputs that needed more code")
+    build.add_argument("--exhaustive-limit", type=int, default=10_000, help="use every possible input if there are at most this many")
+    build.add_argument("--insurance", type=int, default=150, help="keep functions whole that have at most this many unused blocks")
+    build.add_argument("--corpus", type=Path, help="a folder with inputs to always use (default: corpus next to the program)")
+    build.add_argument("--compare", metavar="MODULE:FUNCTION", help="takes two results, and tells if they are equal enough")
+    default = os.environ.get("WASM_PYSHAKE_WORK", Path.home() / ".cache" / "wasm-pyshake")
+    build.add_argument("--work", type=Path, default=default, help="a folder for downloads and libraries, which later builds use again")
+    return result
+
+
+def run_build(options: argparse.Namespace) -> None:
+    paths = [path.resolve() for path in options.path or [Path()]]
+    entry = load_entry(options.entry, paths)
+    same = None
+    if options.compare:
+        module, _, name = options.compare.partition(":")
+        same = getattr(importlib.import_module(module), name)
+    recipes = [RECIPES[name] for name in options.package if name in RECIPES]
+    folders = [package_folder(name) for name in options.package if name not in RECIPES]
+
+    check_deterministic(options.entry, paths, Sampler(entry).varied(5))
+    toolchain = Toolchain(options.work)
+    build = toolchain.work / "builds" / options.entry.replace(":", "-")
+    shutil.rmtree(build, ignore_errors=True)
+    whole = build_whole(toolchain, entry, [*folders, *paths], recipes, build)
+    small = SmallBuild(toolchain, whole)
+    settings = Settings(
+        corpus=Corpus(options.corpus or Path(entry.function.__code__.co_filename).parent / "corpus"),
+        seconds=options.fuzz_seconds,
+        samples=options.samples,
+        rounds=options.rounds,
+        limit=options.exhaustive_limit,
+        mode=options.mode,
+        insurance=options.insurance,
+        same=same,
+        folders=[folder if isinstance(folder, Path) else folder[0] / folder[1] for folder in [*folders, *paths]],
+    )
+    result = improve(entry, small, settings)
+
+    out = options.out
+    out.mkdir(parents=True, exist_ok=True)
+    for name in [*FIRST, *FALLBACK, "names.json"]:
+        (out / name).unlink(missing_ok=True)
+        source = next((f / name for f in (build, RUNTIME) if (f / name).exists()), None)
+        if source and not (options.mode == "strip" and name in FALLBACK):
+            shutil.copyfile(source, out / name)
+    shaken = small.shaken
+    print()
+    print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules)), end="")
+
+
+def main() -> None:
+    sys.stdout.reconfigure(line_buffering=True)
+    options = parser().parse_args()
+    options.run(options)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,19 @@ STAND_INS = {
 }
 
 
+def package_folder(name: str) -> tuple[Path, str]:
+    """The folder that has an installed package."""
+    spec = importlib.util.find_spec(name)
+    if spec is None or not spec.origin:
+        sys.exit(f"There is no installed package named {name}")
+    path = Path(spec.origin)
+    folder = path.parent.parent if path.name == "__init__.py" else path.parent
+    compiled = [*(folder / name).rglob("*.so"), *(folder / name).rglob("*.pyd")]
+    if compiled:
+        print(f"{name} has compiled modules without a recipe, such as {compiled[0].name}")
+    return folder, name
+
+
 @dataclass
 class Whole:
     """A finished build, and what it takes to make its Python code smaller."""
@@ -47,7 +61,7 @@ class Whole:
 
 
 def build_whole(
-    toolchain: Toolchain, entry: Entry, paths: list[Path], recipes: list[Recipe], out: Path
+    toolchain: Toolchain, entry: Entry, paths: list[Path | tuple[Path, str]], recipes: list[Recipe], out: Path
 ) -> Whole:
     """Write ``whole.wasm``, ``runtime.mjs``, ``app.bin`` and ``full.bin`` to ``out``."""
     out.mkdir(parents=True, exist_ok=True)

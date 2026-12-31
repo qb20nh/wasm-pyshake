@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 import sys
-import sysconfig
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -103,6 +102,12 @@ class Explorer:
         """Vary this input too, because it did something new elsewhere."""
         self.pool.append(case)
 
+    def vary(self) -> Case:
+        """An input that is like one of those that did something new."""
+        while True:
+            if case := self._varied() if self.pool else self.draw():
+                return case
+
     def _varied(self) -> Case | None:
         # The newest inputs got furthest.
         weights = range(1, len(self.pool) + 1)
@@ -145,8 +150,3 @@ class Explorer:
                     if stop and stop(case.kwargs):
                         break
         return found
-
-
-def package_folders() -> list[Path]:
-    """Where installed packages are."""
-    return [Path(sysconfig.get_path(name)) for name in ("purelib", "platlib")]
