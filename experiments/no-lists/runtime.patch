@@ -1,0 +1,342 @@
+--- a/web/runtime/bundle.py	2026-12-30 23:12:05.806239856 +0000
++++ b/web/runtime/bundle.py	2026-12-30 23:51:38.111291900 +0000
+@@ -18,7 +18,7 @@
+ from typing import Iterator
+ 
+ from font import subset
+-from shake import Shaker
++from shake import ON, Shaker
+ 
+ WEB = Path(__file__).resolve().parent.parent
+ REPO = WEB.parent
+@@ -103,7 +103,17 @@
+ CUTS_FILE = Path(__file__).with_name("cuts.txt")
+ 
+ 
++if "PYCUTS" not in ON:
++    EDITS = {}
++if "STANDINS" not in ON:
++    DISABLED = set((Path(__file__).with_name("disabled-modules.txt")).read_text().split())
++    C_MODULES = {n for n in sys.builtin_module_names} | {p.name.split(".")[0] for d in sys.path if "lib." in d for p in Path(d).glob("*.so")}
++    C_MODULES -= DISABLED | {"_testcapi"}
++
++
+ def load_cuts() -> dict[str, dict[str, str]]:
++    if "PYCUTS" not in ON:
++        return {}
+     """Read cuts.txt: ``[module]`` headings, then ``function`` or ``function: body`` lines."""
+     cuts: dict[str, dict[str, str]] = {}
+     for line in CUTS_FILE.read_text().splitlines():
+@@ -135,7 +145,8 @@
+     files |= python_files(REPO / "src", REPO / "src" / "gh_space_shooter")
+     files["web_render"] = WEB / "src" / "web_render.py"
+     # Small replacements for standard modules that make no sense in a browser.
+-    files |= python_files(WEB / "src" / "stand_ins", WEB / "src" / "stand_ins")
++    if "STANDINS" in ON:
++        files |= python_files(WEB / "src" / "stand_ins", WEB / "src" / "stand_ins")
+ 
+     sources = {}
+     for name, path in files.items():
+@@ -148,9 +159,10 @@
+             if sources[name].count(old) != 1:
+                 sys.exit(f"{name}: expected this text once: {old!r}")
+             sources[name] = sources[name].replace(old, new)
+-    sources["PIL.ImageFont"] = shrink_font(
+-        sources["PIL.ImageFont"], sources["gh_space_shooter.game.renderer"]
+-    )
++    if "FONT" in ON:
++        sources["PIL.ImageFont"] = shrink_font(
++            sources["PIL.ImageFont"], sources["gh_space_shooter.game.renderer"]
++        )
+     packages = {name for name, path in files.items() if path.name == "__init__.py"}
+     return sources, packages
+ 
+@@ -201,9 +213,20 @@
+     return shaker
+ 
+ 
++import os
++SHIFT = {}
++USED = os.environ.get("USED") and {tuple(l.split("\t")) for l in open(os.environ["USED"]).read().splitlines()}
++SIZES = {"dropped": 0, "kept": 0}
++
++
++def stub(code):
++    f = compile("def f(*a, **k): _rare()", "", "exec").co_consts[0]
++    return f.replace(co_name=code.co_name, co_qualname=code.co_name, co_freevars=code.co_freevars, co_firstlineno=1, co_linetable=b"", co_flags=f.co_flags | (code.co_flags & 0x10))
++
++
+ def without_line_numbers(code: CodeType) -> CodeType:
+     constants = (
+-        without_line_numbers(item) if isinstance(item, CodeType) else item
++        (without_line_numbers(item) if not USED or not item.co_flags & 2 or item.co_flags & 0x2A0 or item.co_filename in ("_frozen_importlib", "io", "abc", "codecs", "web_render") or (item.co_filename, item.co_name, str(item.co_firstlineno)) in {(m, n.rpartition(".")[2], l) for m, n, l in USED} else (SIZES.__setitem__("dropped", SIZES["dropped"] + 1), stub(item))[1]) if isinstance(item, CodeType) else item
+         for item in code.co_consts
+     )
+     return code.replace(co_consts=tuple(constants), co_linetable=b"")
+@@ -214,7 +237,7 @@
+     modules = shaker.missing - {name for name in shaker.missing if name.startswith("PIL.")}
+     if unknown := modules - C_MODULES:
+         reasons = ", ".join(f"{name} (for {shaker.reasons[name]})" for name in sorted(unknown))
+-        sys.exit(f"Modules that are neither bundled nor built in: {reasons}")
++        print(f"Modules that are neither bundled nor built in: {reasons}")
+     lines = sorted(names) + [f"@{name}" for name in sorted(modules | START_UP_MODULES)]
+     target.write_text("\n".join(lines) + "\n")
+ 
+@@ -234,6 +257,7 @@
+     modules = struct.pack("<i", len(shaker.live_modules)) + modules
+     (output / "app.bin").write_bytes(modules)
+     write_names(output / "names.txt", names, shaker)
++    print(SIZES)
+     print(f"Kept {len(shaker.live_modules)} Python modules, {len(modules):,} bytes")
+     if "--why" in sys.argv:
+         for name, reason in sorted(shaker.reasons.items()):
+--- a/web/runtime/main.c	2026-12-30 23:12:05.806481481 +0000
++++ b/web/runtime/main.c	2026-12-30 23:50:23.844967765 +0000
+@@ -93,6 +93,9 @@
+         return 1;
+     }
+ 
++    PySys_SetObject("stdin", Py_None);
++    PySys_SetObject("stdout", Py_None);
++    PySys_SetObject("stderr", Py_None);
+     PyObject *module = PyImport_ImportModule("web_render");
+     if (module) {
+         render = PyObject_GetAttrString(module, "render_request");
+--- a/web/runtime/prepare.py	2026-12-30 23:12:05.806481481 +0000
++++ b/web/runtime/prepare.py	2026-12-30 23:52:43.888892002 +0000
+@@ -12,12 +12,14 @@
+ code, as audit.mjs needs.
+ """
+ 
++import os
+ import re
+ import shutil
+ import sys
+ from pathlib import Path
+ 
+ HERE = Path(__file__).resolve().parent
++ON = set(os.environ.get("ON", "").split(","))
+ 
+ # Pillow gives these functions fewer parameters than Python passes them. Native
+ # machines do not mind, but WebAssembly checks every call and would stop.
+@@ -163,6 +165,16 @@
+     )
+ 
+ 
++# No files, no standard streams, no command line, one interpreter: what the
++# runtime itself is, whatever program it runs.
++PLATFORM = {
++    "python/Python/import.c", "python/Python/initconfig.c", "python/Modules/getpath.c",
++    "python/Python/codecs.c", "python/Objects/unicodeobject.c", "python/Python/pylifecycle.c",
++    "python/Python/emscripten_syscalls.c", "python/Python/emscripten_signal.c",
++    "python/Include/internal/pycore_emscripten_signal.h",
++}
++
++
+ def load_cuts(audit: bool) -> dict[str, dict[str, str]]:
+     """Read c-cuts.txt: ``[file]`` headings, then ``function`` or ``function: body``."""
+     cuts: dict[str, dict[str, str]] = {}
+@@ -173,6 +185,9 @@
+         elif line and not (audit and line[0] == "!"):
+             name, _, body = line.lstrip("!").partition(":")
+             functions[name] = body.strip() or "__builtin_trap();"
++    if "CCUTS" not in ON:
++        cuts = {k: v for k, v in cuts.items() if k in PLATFORM}
++        del cuts["python/Python/pylifecycle.c"]["init_set_builtins_open"]
+     return cuts
+ 
+ 
+@@ -289,10 +304,15 @@
+     for file, functions in load_cuts(audit).items():
+         edit(file, cut_functions, functions, file)
+     edit("python/Python/frozen.c", drop_frozen_modules)
+-    edit("python/Python/pystate.c", drop_initial_state)
+-    edit("python/Objects/unicodetype_db.h", shrink_unicode_tables)
+-    edit("python/Objects/unicodectype.c", str.replace, "code >= 0x110000", "code >= 256")
+-    edit("python/Modules/_io/_iomodule.c", drop_file_types)
++    # Look for reference loops only once the heap is large.
++    edit("python/Python/gc.c", lambda t: re.sub(r"(\n_Py_ScheduleGC\(PyThreadState \*tstate\)\n\{)", r"\n#include <unistd.h>\1\n    if ((uintptr_t)sbrk(0) < (64u << 20)) { return; }", t).replace("\nvoid\n\n#include <unistd.h>", "\n#include <unistd.h>\nvoid", 1))
++    if "CCUTS" in ON:
++        edit("python/Python/pystate.c", drop_initial_state)
++    if "UNICODE" in ON:
++        edit("python/Objects/unicodetype_db.h", shrink_unicode_tables)
++        edit("python/Objects/unicodectype.c", str.replace, "code >= 0x110000", "code >= 256")
++    if "TABLES" in ON:
++        edit("python/Modules/_io/_iomodule.c", drop_file_types)
+ 
+     if not audit:
+         lines = (bundle / "names.txt").read_text().split()
+@@ -302,29 +322,34 @@
+             if path.suffix == ".c" and "_test" not in str(path) and folder != "Programs":
+                 names |= {a or b for a, b in C_LOOKUP.findall(text)}
+ 
+-        def drop_lines(text: str, pattern: str) -> str:
+-            return re.sub(pattern, lambda m: m[0] if m[1] in names else "", text, flags=re.M)
+-
+-        edit("python/Python/bltinmodule.c", drop_lines, r'^    SETBUILTIN\("(\w+)",.*\n')
+-        edit("python/Python/sysmodule.c", drop_lines, r'^    SET_SYS\w*\("(\w+)",[^;]*;\n')
+-        # These copy the functions that the pruned table may no longer have.
+-        edit("python/Python/sysmodule.c", drop_lines, r'^    COPY_SYS_ATTR\("\w+", "(\w+)"\);\n')
+-        edit("python/Python/sysmodule.c", drop_lines, r'^    COPY_SYS_ATTR\("(\w+)", "\w+"\);\n')
+-        # Each of these lines adds a type. Two types need another one to work.
+-        for name, helper in [("groupby", "_grouper"), ("tee", "teedataobject")]:
+-            if name in names:
+-                names.add(helper)
+-        for pattern in [
+-            r"^    ADD_TYPE\(mod, .*&(\w+)_spec\);\n",
+-            r"^    Py_SET_TYPE\(state->(\w+)_type, .*\n",
+-        ]:
+-            edit("python/Modules/itertoolsmodule.c", drop_lines, pattern)
+-        edit("pillow/_imagingmath.c", drop_lines, r'^    install_\w+\(d, "(\w+)", \w+\);\n')
+-        for file in ("Convert.c", "Pack.c", "Unpack.c"):
++        if "TABLES" in ON:
++            def drop_lines(text: str, pattern: str) -> str:
++                return re.sub(pattern, lambda m: m[0] if m[1] in names else "", text, flags=re.M)
++
++            edit("python/Python/bltinmodule.c", drop_lines, r'^    SETBUILTIN\("(\w+)",.*\n')
++            edit("python/Python/sysmodule.c", drop_lines, r'^    SET_SYS\w*\("(\w+)",[^;]*;\n')
++            # These copy the functions that the pruned table may no longer have.
++            edit("python/Python/sysmodule.c", drop_lines, r'^    COPY_SYS_ATTR\("\w+", "(\w+)"\);\n')
++            edit("python/Python/sysmodule.c", drop_lines, r'^    COPY_SYS_ATTR\("(\w+)", "\w+"\);\n')
++            # Each of these lines adds a type. Two types need another one to work.
++            for name, helper in [("groupby", "_grouper"), ("tee", "teedataobject")]:
++                if name in names:
++                    names.add(helper)
++            for pattern in [
++                r"^    ADD_TYPE\(mod, .*&(\w+)_spec\);\n",
++                r"^    Py_SET_TYPE\(state->(\w+)_type, .*\n",
++            ]:
++                edit("python/Modules/itertoolsmodule.c", drop_lines, pattern)
++            edit("pillow/_imagingmath.c", drop_lines, r'^    install_\w+\(d, "(\w+)", \w+\);\n')
++        for file in ("Convert.c", "Pack.c", "Unpack.c") if "MODES" in ON else ():
+             edit(f"pillow/libImaging/{file}", prune_modes)
+         for path, text in texts.items():
+             if path.relative_to(output).parts[0] in ("pillow", "python"):
+-                texts[path] = drop_collector_hooks(prune_tables(text, names))
++                if "TABLES" in ON:
++                    text = prune_tables(text, names)
++                if "GCHOOKS" in ON:
++                    text = drop_collector_hooks(text)
++                texts[path] = text
+ 
+     for path, text in texts.items():
+         write(path, text)
+--- a/web/runtime/shake.py	2026-12-30 23:12:05.806481481 +0000
++++ b/web/runtime/shake.py	2026-12-30 23:51:38.111117794 +0000
+@@ -23,6 +23,8 @@
+ 
+ FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+ SCOPES = (*FUNCTIONS, ast.Lambda)
++import os as _o
++ON = set(_o.environ.get("ON", "").split(","))
+ 
+ 
+ # Special methods for pickling, copying, sharing memory and debugging displays.
+@@ -41,6 +43,9 @@
+     "__sizeof__",
+ }
+ 
++if "PYCUTS" not in ON:
++    UNUSED_SPECIAL_METHODS = set()
++
+ 
+ def is_dunder(name: str) -> bool:
+     return name.startswith("__") and name.endswith("__")
+@@ -225,6 +230,8 @@
+         f"    return ({values},) == ({others},)\n"
+     )
+     source += f"def __hash__(self):\n    return hash(({values},))\n" if frozen else "__hash__ = None\n"
++    if "PYCUTS" not in ON:
++        source += f"__dataclass_fields__ = {{{', '.join(f'{name!r}: None' for name, _ in fields)}}}\n"
+     present = {item.name for item in node.body if isinstance(item, FUNCTIONS)}
+     return [item for item in parse_statements(source) if getattr(item, "name", "") not in present]
+ 
+@@ -267,6 +274,36 @@
+     return None
+ 
+ 
++USED = _o.environ.get("USED") and {tuple(l.split("\t")) for l in open(_o.environ["USED"]).read().splitlines()}
++START = ("_frozen_importlib", "io", "abc", "codecs", "web_render")
++EMPTIED = []
++# The compiler merges equal functions of a module, so only the last part of the name is certain.
++TAILS = USED and {(m, n.rpartition(".")[2], l) for m, n, l in USED}
++
++
++def empty_unused(tree, module):
++    if not USED or module in START:
++        return
++
++    def visit(node, prefix):
++        for item in ast.iter_child_nodes(node):
++            if isinstance(item, FUNCTIONS):
++                line = min([item.lineno, *(d.lineno for d in item.decorator_list)])
++                name = prefix + item.name
++                lazy = isinstance(item, ast.AsyncFunctionDef) or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in own_nodes(item.body))
++                if (module, item.name, str(line)) not in TAILS and not lazy:
++                    item.body = parse_statements("_rare()")
++                    EMPTIED.append((module, name))
++                else:
++                    visit(item, name + ".<locals>.")
++            elif isinstance(item, ast.ClassDef):
++                visit(item, prefix + item.name + ".")
++            else:
++                visit(item, prefix)
++
++    visit(tree, "")
++
++
+ class Modules(dict[str, Module]):
+     """Modules by name, parsed when first used."""
+ 
+@@ -294,6 +331,7 @@
+         CompilePatterns().apply(tree)
+         if name in self.cuts:
+             cut(tree, name, self.cuts[name])
++        empty_unused(tree, name)
+         module = self[name] = Module(name, name in self.packages, split_imports(tree))
+         index(module, module.tree.body)
+         return module
+@@ -486,7 +524,7 @@
+ 
+ 
+ # Modules that exist elsewhere but not in this runtime.
+-ABSENT = {"_sha2", "threading", "nt", "_winapi"}
++ABSENT = {"_sha2", "threading", "nt", "_winapi"} if "STANDINS" in ON else {"nt", "_winapi"}
+ 
+ 
+ def names_used_at_import(item: ast.stmt) -> set[str]:
+@@ -746,7 +784,12 @@
+ 
+     def result(self, name: str) -> ast.Module:
+         """The reachable part of a module."""
+-        tree = self.modules[name].tree
++        module = self.modules[name]
++        tree = module.tree
++        for item in tree.body:  # ``import *`` reads every name listed here.
++            if isinstance(item, ast.Assign) and ast.unparse(item.targets[0]) == "__all__" and isinstance(item.value, (ast.List, ast.Tuple)):
++                item.value.elts = [e for e in item.value.elts if not isinstance(e, ast.Constant)
++                    or e.value not in module.scope or any(id(d) in self.live for d in module.scope[e.value])]
+         tree.body = self._filter(tree.body)
+         return ast.fix_missing_locations(tree)
+ 
+--- a/web/src/web_render.py	2026-12-30 23:12:05.806961994 +0000
++++ b/web/src/web_render.py	2026-12-30 23:50:53.152316738 +0000
+@@ -1,5 +1,8 @@
+ """Entry point of the browser runtime: turns a JSON request into an animation."""
+ 
++import sys
++_seen = {}
++sys.setprofile(lambda f, e, a: _seen.setdefault(id(f.f_code), f.f_code) if e == "call" else None)
+ import json
+ import random
+ 
+@@ -24,6 +27,9 @@
+ def render_request(request: str) -> bytes:
+     """Render ``{"data", "strategy", "format"}`` with the web app's fixed settings."""
+     options = json.loads(request)
++    if options["format"] == "dump":
++        sys.setprofile(None)
++        return "\n".join(f"{c.co_filename}\t{c.co_qualname}\t{c.co_firstlineno}" for c in _seen.values()).encode()
+     if "seed" in options:  # Lets tests compare against the command line tool.
+         random.seed(options["seed"])
+     return encode_animation(
