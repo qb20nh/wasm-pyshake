@@ -1,0 +1,126 @@
+"""Collect Python sources and pack modules into the file that the runtime reads."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import marshal
+import struct
+import sys
+from pathlib import Path
+from types import CodeType
+
+from wasm_pyshake.shake import IMPORTLIB
+
+# Folders of the standard library that no program needs.
+IGNORED = {"test", "idlelib", "site-packages", "lib-dynload", "turtledemo", "ensurepip", "config"}
+
+
+def read_sources(folders: list[Path]) -> tuple[dict[str, str], set[str]]:
+    """The text of every module below ``folders``, and which ones are packages.
+
+    A module in a later folder replaces one with the same name.
+    """
+    sources: dict[str, str] = {}
+    packages: set[str] = set()
+    for folder in folders:
+        for path in sorted(folder.rglob("*.py")):
+            parts = path.relative_to(folder).with_suffix("").parts
+            if parts[0] in IGNORED or not all(part.isidentifier() for part in parts):
+                continue
+            name = ".".join(parts).removesuffix(".__init__")
+            try:
+                sources[name] = path.read_text("utf-8")
+            except UnicodeDecodeError:
+                continue  # An encoding test inside the standard library.
+            packages.discard(name)
+            if path.name == "__init__.py":
+                packages.add(name)
+        if "importlib._bootstrap" in sources:
+            sources[IMPORTLIB] = sources["importlib._bootstrap"]
+    return sources, packages
+
+
+def host_c_modules() -> dict[str, set[str]]:
+    """The names in each C module of the Python that runs this tool."""
+    names = {name for name in sys.stdlib_module_names if name not in ("antigravity", "this")}
+    modules = {}
+    for name in sorted(names):
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            continue
+        if spec and spec.origin and not spec.origin.endswith((".py", ".pyc")) and spec.origin != "frozen":
+            modules[name] = {
+                item for item in dir(importlib.import_module(name)) if not item.startswith("__")
+            }
+    return modules
+
+
+def without_line_tables(code: CodeType) -> CodeType:
+    constants = tuple(
+        without_line_tables(item) if isinstance(item, CodeType) else item for item in code.co_consts
+    )
+    return code.replace(co_consts=constants, co_linetable=b"")
+
+
+def pack(modules: dict[str, ast.Module], packages: set[str]) -> bytes:
+    """All modules in one file, which ``add_modules()`` in main.c reads.
+
+    It has their number, then for each a name, its code size (negative for a
+    package) and its code. Numbers have four bytes.
+    """
+    result = struct.pack("<i", len(modules))
+    for name, tree in modules.items():
+        code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
+        data = marshal.dumps(without_line_tables(code))
+        size = -len(data) if name in packages else len(data)
+        result += name.encode() + b"\0" + struct.pack("<i", size) + data
+    return result
+
+
+def unpack(data: bytes) -> list[tuple[str, bool, bytes]]:
+    modules = []
+    position = 4
+    while position < len(data):
+        end = data.index(0, position)
+        (size,) = struct.unpack_from("<i", data, end + 1)
+        name, start = data[position:end].decode(), end + 5
+        position = start + abs(size)
+        modules.append((name, size < 0, data[start:position]))
+    return modules
+
+
+# How many bits the filter of names has for each name, and sets for each.
+BITS_PER_NAME = 10
+HASHES = 7
+
+
+def places(name: str, bits: int) -> list[int]:
+    first = fnv1a(name.encode("utf-8", "surrogatepass"), 0x811C9DC5)
+    step = fnv1a(name.encode("utf-8", "surrogatepass"), 0x01000193) | 1
+    return [(first + i * step) % 2**32 % bits for i in range(HASHES)]
+
+
+def fnv1a(data: bytes, value: int) -> int:
+    for byte in data:
+        value = (value ^ byte) * 0x01000193 % 2**32
+    return value
+
+
+def bloom(names: set[str]) -> bytes:
+    """A small filter that knows all ``names``, and wrongly about 1% of others.
+
+    It has the number of bits in four bytes, then the bits. hooks.c reads it.
+    """
+    bits = len(names) * BITS_PER_NAME
+    table = bytearray((bits + 7) // 8)
+    for name in names:
+        for place in places(name, bits):
+            table[place // 8] |= 1 << place % 8
+    return struct.pack("<I", bits) + table
+
+
+def bloom_has(data: bytes, name: str) -> bool:
+    (bits,) = struct.unpack_from("<I", data)
+    return bits > 0 and all(data[4 + p // 8] >> p % 8 & 1 for p in places(name, bits))

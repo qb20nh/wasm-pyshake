@@ -1,0 +1,487 @@
+"""Rewrite Python code so that less of it is needed to do the same.
+
+Dataclasses, named tuples and regular expressions normally write or compile code
+while a program starts. They are worked out here instead, so the WebAssembly
+build does not need the Python compiler or the ``re`` module for them. A form
+that is not handled exactly stays as it is.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import re._compiler
+import re._constants
+import re._parser
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTIONS, ast.Lambda)
+
+# Conditions with one possible outcome in a WebAssembly build.
+KNOWN_CONDITIONS = {
+    "TYPE_CHECKING": False,
+    "typing.TYPE_CHECKING": False,
+    "__name__ == '__main__'": False,
+    "'posix' in _names": True,
+    "'nt' in _names": False,
+    "hasattr(_os, 'fork')": False,
+}
+KNOWN_NAMES = {"sys.platform": "emscripten", "os.name": "posix"}
+
+
+@dataclass(frozen=True)
+class Options:
+    """What the program looks at, and must therefore stay."""
+
+    docstrings: bool = False
+    annotations: bool = False
+    dataclass_fields: bool = False
+
+
+def parse_statements(source: str) -> list[ast.stmt]:
+    return ast.parse(source).body
+
+
+def place(items: list[ast.stmt], at: ast.stmt) -> list[ast.stmt]:
+    """Put generated code on the line of the class it is for.
+
+    A line and a name then still tell functions apart.
+    """
+    for item in items:
+        for node in ast.walk(item):
+            if "lineno" in node._attributes:
+                node.lineno = node.end_lineno = at.lineno
+                node.col_offset = node.end_col_offset = at.col_offset
+    return items
+
+
+def last_name(node: ast.expr) -> str:
+    """``field`` for ``field``, ``dataclasses.field`` and ``dataclasses.field()``."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    return ast.unparse(node).split(".")[-1]
+
+
+def own_nodes(body: list) -> Iterator[ast.AST]:
+    """All nodes of a function body, without going into nested functions."""
+    stack = list(body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (*SCOPES, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def drop_docstring(node) -> None:
+    if ast.get_docstring(node, clean=False) is not None:
+        node.body = node.body[1:] or [ast.Pass()]
+
+
+def known_value(test: ast.expr) -> bool | None:
+    """The outcome of a condition, or None if it depends on the running program."""
+    text = ast.unparse(test)
+    if text in KNOWN_CONDITIONS:
+        return KNOWN_CONDITIONS[text]
+    match test:
+        case ast.Compare(left=left, ops=[op], comparators=[ast.Constant(str(other))]):
+            value = KNOWN_NAMES.get(ast.unparse(left))
+            if value and isinstance(op, (ast.Eq, ast.NotEq)):
+                return (value == other) == isinstance(op, ast.Eq)
+        case ast.UnaryOp(op=ast.Not(), operand=operand):
+            value = known_value(operand)
+            return None if value is None else not value
+        case ast.BoolOp(op=op, values=values):
+            decisive = isinstance(op, ast.Or)
+            outcomes = [known_value(value) for value in values]
+            if decisive in outcomes:
+                return decisive
+            if None not in outcomes:
+                return not decisive
+    return None
+
+
+class Simplify(ast.NodeTransformer):
+    """Drop type information and docstrings, and expand generated classes."""
+
+    def __init__(self, options: Options):
+        self.options = options
+
+    def visit_FunctionDef(self, node):
+        self.generic_visit(node)
+        if not self.options.annotations:
+            node.returns = None
+            for argument in ast.walk(node.args):
+                if isinstance(argument, ast.arg):
+                    argument.annotation = None
+        if not self.options.docstrings:
+            drop_docstring(node)
+        # Signatures written only for type checkers.
+        if any(last_name(item) == "overload" for item in node.decorator_list):
+            return None
+        node.decorator_list = [
+            item for item in node.decorator_list if not is_entry_mark(item)
+        ]
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        if [ast.unparse(base) for base in node.bases] in (["TypedDict"], ["typing.TypedDict"]):
+            return place(parse_statements(f"{node.name} = dict"), node)[0]
+        if not self.options.annotations:
+            expand_dataclass(node, self.options)
+            expand_named_tuple(node)
+        self.generic_visit(node)
+        if not self.options.annotations:
+            drop_type_bases(node)
+        if not self.options.docstrings:
+            drop_docstring(node)
+        node.body = node.body or [ast.Pass()]
+        return node
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        return expand_namedtuple_call(node) or node
+
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if self.options.annotations or getattr(node, "needed", False):
+            return node
+        if node.value is None:
+            return None
+        return ast.copy_location(ast.Assign([node.target], node.value), node)
+
+    def visit_If(self, node):
+        value = known_value(node.test)
+        if value is None:
+            self.generic_visit(node)
+            return node
+        node.body = node.body if value else node.orelse
+        node.orelse = []
+        if not node.body:
+            return None
+        node.test = ast.Constant(True)  # The compiler drops the test.
+        self.generic_visit(node)
+        return node
+
+    def visit_IfExp(self, node):
+        value = known_value(node.test)
+        if value is not None:
+            return self.visit(node.body if value else node.orelse)
+        self.generic_visit(node)
+        return node
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if ast.unparse(node.func) in ("cast", "typing.cast") and len(node.args) == 2:
+            return node.args[1]
+        return node
+
+    def visit_Expr(self, node):
+        self.generic_visit(node)
+        if isinstance(node.value, ast.Constant) and not self.options.docstrings:
+            return None
+        return node
+
+
+def is_entry_mark(decorator: ast.expr) -> bool:
+    return isinstance(decorator, ast.Call) and ast.unparse(decorator.func) in (
+        "entry",
+        "wasm_pyshake.entry",
+    )
+
+
+def drop_type_bases(node: ast.ClassDef) -> None:
+    """Remove ``Generic`` and ``Protocol``, which only mean something to type checkers.
+
+    Checking against a protocol does need them.
+    """
+    if any(last_name(item) == "runtime_checkable" for item in node.decorator_list):
+        return
+    kept, subscripted = [], False
+    for base in node.bases:
+        plain = base.value if isinstance(base, ast.Subscript) else base
+        if ast.unparse(plain) in ("Generic", "Protocol", "typing.Generic", "typing.Protocol"):
+            subscripted |= isinstance(base, ast.Subscript)
+        else:
+            kept.append(base)
+    if len(kept) < len(node.bases):
+        node.bases = kept
+        if subscripted:  # ``Box[int]()`` must still work.
+            method = "__class_getitem__ = classmethod(lambda cls, item: cls)"
+            node.body += place(parse_statements(method), node)
+
+
+def class_fields(node: ast.ClassDef) -> list[tuple[str, ast.expr | None]] | None:
+    """Names and defaults of annotated fields, or None if there is a special one."""
+    fields = []
+    for item in node.body:
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            kind = ast.unparse(item.annotation)
+            if "InitVar" in kind or "KW_ONLY" in kind:
+                return None
+            if "ClassVar" not in kind:
+                fields.append((item.target.id, item.value))
+    return fields
+
+
+def without_fields(node: ast.ClassDef, fields) -> list[ast.stmt]:
+    names = {name for name, _ in fields}
+    return [
+        item
+        for item in node.body
+        if not (isinstance(item, ast.AnnAssign) and ast.unparse(item.target) in names)
+    ]
+
+
+def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
+    """Write out the methods that ``@dataclass`` would make."""
+    call = next((d for d in node.decorator_list if last_name(d) == "dataclass"), None)
+    if call is None:
+        return
+    fields = class_fields(node)
+    methods = None
+    arguments = call.args + call.keywords if isinstance(call, ast.Call) else []
+    frozen = [ast.unparse(item) for item in arguments] == ["frozen=True"]
+    if fields is not None and not options.dataclass_fields and not node.bases and not node.keywords:
+        if not arguments or frozen:
+            methods = dataclass_methods(node, fields, frozen)
+    if methods is None:
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign):
+                item.needed = True
+        return
+    # Defaults stay readable on the class, except those made by a factory.
+    defaults = [
+        ast.Assign([ast.Name(name, ast.Store())], value)
+        for name, value in fields
+        if value is not None and not (isinstance(value, ast.Call) and last_name(value) == "field")
+    ]
+    node.body = [*without_fields(node, fields), *place(defaults, node), *place(methods, node)]
+    node.decorator_list.remove(call)
+
+
+def dataclass_methods(node, fields, frozen: bool) -> list[ast.stmt] | None:
+    parameters, assignments = ["self"], []
+    for name, value in fields:
+        if isinstance(value, ast.Call) and last_name(value) == "field":
+            if [keyword.arg for keyword in value.keywords] != ["default_factory"]:
+                return None
+            # Nobody passes the built-in ``super`` itself, so it means "not given".
+            parameters.append(f"{name}=super")
+            factory = ast.unparse(value.keywords[0].value)
+            assignments.append((name, f"({factory})() if {name} is super else {name}"))
+        elif value is not None:
+            parameters.append(f"{name}={name}")
+            assignments.append((name, name))
+        else:
+            parameters.append(name)
+            assignments.append((name, name))
+    present = {item.name for item in node.body if isinstance(item, FUNCTIONS)}
+    present |= {
+        ast.unparse(target)
+        for item in node.body
+        if isinstance(item, ast.Assign)
+        for target in item.targets
+    }
+    if present & {"__init__", "__setattr__", "__delattr__", "__hash__", "__match_args__"}:
+        return None
+    store = "object.__setattr__(self, {0!r}, {1})" if frozen else "self.{0} = {1}"
+    lines = [store.format(name, text) for name, text in assignments]
+    if "__post_init__" in present:
+        lines.append("self.__post_init__()")
+    names = [name for name, _ in fields]
+    shown = ", ".join(f"{name}={{self.{name}!r}}" for name in names)
+    same = " and ".join(f"self.{name} == other.{name}" for name in names) or "True"
+    values = "".join(f"self.{name}, " for name in names)
+    source = (
+        f"def __init__({', '.join(parameters)}):\n    " + "\n    ".join(lines or ["pass"]) + "\n"
+        "def __repr__(self):\n"
+        f"    return f\"{{self.__class__.__qualname__}}({shown})\"\n"
+        "def __eq__(self, other):\n"
+        "    if self is other:\n        return True\n"
+        "    if other.__class__ is self.__class__:\n"
+        f"        return {same}\n"
+        "    return NotImplemented\n"
+        f"__match_args__ = {tuple(names)!r}\n"
+    )
+    if frozen:
+        source += f"def __hash__(self):\n    return hash(({values}))\n"
+        for method, extra, verb in [
+            ("__setattr__", ", value", "assign to"),
+            ("__delattr__", "", "delete"),
+        ]:
+            source += (
+                f"def {method}(self, name{extra}):\n"
+                f"    if type(self) is __class__ or name in {tuple(names)!r}:\n"
+                "        from dataclasses import FrozenInstanceError\n"
+                f"        raise FrozenInstanceError(f\"cannot {verb} field {{name!r}}\")\n"
+                f"    super().{method}(name{extra})\n"
+            )
+    elif "__eq__" not in present:
+        source += "__hash__ = None\n"
+    return [item for item in parse_statements(source) if getattr(item, "name", "") not in present]
+
+
+def named_tuple_methods(fields) -> list[ast.stmt]:
+    names = [field for field, _ in fields]
+    parameters = "".join(
+        f", {field}={field}" if value is not None else f", {field}" for field, value in fields
+    )
+    shown = ", ".join(f"{field}=%r" for field in names)
+    values = "".join(f"{field}, " for field in names)
+    count = len(names)
+    defaults = ", ".join(f"{field!r}: {field}" for field, value in fields if value is not None)
+    source = f"""
+__slots__ = ()
+_fields = __match_args__ = {tuple(names)!r}
+_field_defaults = {{{defaults}}}
+def __new__(_cls{parameters}):
+    return tuple.__new__(_cls, ({values}))
+@classmethod
+def _make(cls, iterable):
+    result = tuple.__new__(cls, iterable)
+    if len(result) != {count}:
+        raise TypeError(f"Expected {count} arguments, got {{len(result)}}")
+    return result
+def _replace(self, /, **kwds):
+    result = self._make(map(kwds.pop, {tuple(names)!r}, self))
+    if kwds:
+        raise TypeError(f"Got unexpected field names: {{list(kwds)!r}}")
+    return result
+__replace__ = _replace
+def __repr__(self):
+    return self.__class__.__name__ + {f"({shown})"!r} % self
+def _asdict(self):
+    return dict(zip(self._fields, self))
+def __getnewargs__(self):
+    return tuple(self)
+from _collections import _tuplegetter
+"""
+    # Defaults become accessors only after everything has read them.
+    source += "".join(f"{field} = _tuplegetter({i}, None)\n" for i, field in enumerate(names))
+    return parse_statements(source)
+
+
+def expand_named_tuple(node: ast.ClassDef) -> None:
+    if [ast.unparse(base) for base in node.bases] not in (["NamedTuple"], ["typing.NamedTuple"]):
+        return
+    fields = class_fields(node)
+    if fields is None:
+        return
+    defaults = [
+        ast.Assign([ast.Name(name, ast.Store())], value) for name, value in fields if value
+    ]
+    own = [item for item in without_fields(node, fields) if not isinstance(item, ast.Pass)]
+    names = {item.name for item in own if isinstance(item, FUNCTIONS)}
+    made = [
+        item
+        for item in named_tuple_methods(fields)
+        if getattr(item, "name", "") not in names
+    ]
+    node.bases = [ast.Name("tuple", ast.Load())]
+    node.body = [*place(defaults, node), *place(made, node), *own]
+
+
+def expand_namedtuple_call(node: ast.Assign) -> ast.ClassDef | None:
+    call = node.value
+    if not (
+        isinstance(call, ast.Call)
+        and last_name(call) == "namedtuple"
+        and len(call.args) == 2
+        and not call.keywords
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ):
+        return None
+    try:
+        title, names = map(ast.literal_eval, call.args)
+    except ValueError:
+        return None  # Not a plain list of names.
+    names = names.replace(",", " ").split() if isinstance(names, str) else list(names)
+    if title != node.targets[0].id or not all(name.isidentifier() for name in names):
+        return None
+    made = parse_statements(f"class {title}(tuple):\n    pass")[0]
+    made.body = named_tuple_methods([(name, None) for name in names])
+    return place([made], node)[0]
+
+
+class CompilePatterns(ast.NodeTransformer):
+    """Compile the regular expressions now, so the program needs no ``re`` module.
+
+    ``re.sub("a+", x, y)`` becomes ``_pattern_0.sub(x, y)``.
+    """
+
+    METHODS = {
+        "compile": 0, "match": 1, "fullmatch": 1, "search": 1, "findall": 1, "finditer": 1,
+        "split": 2, "sub": 3, "subn": 3,
+    }  # fmt: skip
+
+    def __init__(self):
+        self.patterns: list[ast.stmt] = []
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        match node:
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name("re"), attr=method),
+                args=[ast.Constant(str() | bytes() as pattern), *rest],
+            ) if method in self.METHODS and len(rest) <= self.METHODS[method]:
+                pass
+            case _:
+                return node
+        if any(keyword.arg in (None, "flags", "pattern") for keyword in node.keywords):
+            return node
+        try:
+            code = compile_pattern(pattern)
+        except re.PatternError:
+            return node
+        name = f"_pattern_{len(self.patterns)}"
+        self.patterns += parse_statements(f"{name} = _sre_compile({code})")
+        if method == "compile":
+            return ast.copy_location(ast.Name(name, ast.Load()), node)
+        attribute = ast.Attribute(ast.Name(name, ast.Load()), method, ast.Load())
+        return ast.copy_location(ast.Call(attribute, rest, node.keywords), node)
+
+    def apply(self, tree: ast.Module) -> None:
+        places = [i for i, item in enumerate(tree.body) if ast.unparse(item) == "import re"]
+        if not places:
+            return  # ``re`` could be something else here.
+        self.visit(tree)
+        if self.patterns:
+            imports = parse_statements("from _sre import compile as _sre_compile")
+            tree.body[places[0] : places[0]] = imports + self.patterns
+
+
+def compile_pattern(pattern: str | bytes) -> str:
+    """The arguments that rebuild a pattern, as source text for a 32-bit runtime."""
+    modules = (re._constants, re._parser, re._compiler)
+    limit = re._constants.MAXREPEAT
+    small = re._constants._NamedIntConstant(2**31 - 1, "MAXREPEAT")
+    try:
+        for module in modules:
+            module.MAXREPEAT = small
+        parsed = re._parser.parse(pattern, 0)
+        code = [int(item) for item in re._compiler._code(parsed, 0)]
+    finally:
+        for module in modules:
+            module.MAXREPEAT = limit
+    names = parsed.state.groupdict
+    index = [None] * parsed.state.groups
+    for name, number in names.items():
+        index[number] = name
+    flags = int(parsed.state.flags)
+    return f"{pattern!r}, {flags}, {code}, {parsed.state.groups - 1}, {names}, {tuple(index)}"
+
+
+def simplify(source: str, options: Options) -> ast.Module:
+    tree = Simplify(options).visit(ast.parse(source))
+    if not options.docstrings and ast.get_docstring(tree, clean=False) is not None:
+        tree.body = tree.body[1:]
+    for node in ast.walk(tree):
+        if getattr(node, "body", None) == [] and node is not tree:
+            node.body = [ast.Pass()]
+    CompilePatterns().apply(tree)
+    return ast.fix_missing_locations(tree)

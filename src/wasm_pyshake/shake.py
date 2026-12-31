@@ -1,0 +1,625 @@
+"""Remove the Python code that a program can never run.
+
+Starts from the entry function and follows every reference. A module-level name
+is kept when reachable code refers to it. A method is kept when its class is kept
+and reachable code uses an attribute (or a string) with its name, whatever the
+object, because the type of an object is not known here. Names that are put
+together at run time cannot be seen this way. They are in ``Shaken.removed``, so
+that the running program can notice when it asks for one.
+"""
+
+from __future__ import annotations
+
+import ast
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from wasm_pyshake.simplify import FUNCTIONS, SCOPES, Options, own_nodes, simplify
+
+# The start of importlib, which the interpreter holds itself.
+IMPORTLIB = "_frozen_importlib"
+# Functions that C code calls by name.
+START_UP = [
+    (IMPORTLIB, name)
+    for name in ("_install", "_find_and_load", "_handle_fromlist", "_lock_unlock_module")
+]
+# Modules that others register under a second name.
+MODULE_ALIASES = {"collections.abc": "_collections_abc", "os.path": "posixpath"}
+# Ways to find names that a program does not write down.
+REFLECTION = {"vars", "dir", "globals", "locals"}
+# Functions of ``dataclasses`` that read more than an expanded class has.
+FIELD_READERS = {"fields", "asdict", "astuple", "replace", "is_dataclass"}
+ANNOTATION_READERS = {"get_type_hints", "get_annotations", "signature", "Signature"}
+
+
+@dataclass
+class Shaken:
+    modules: dict[str, ast.Module]
+    packages: set[str]
+    c_modules: set[str]
+    removed: set[str]
+    reflection: list[str]
+    reasons: dict[str, str]  # what first needed each module
+
+
+@dataclass
+class Module:
+    name: str
+    is_package: bool
+    tree: ast.Module
+    # The statements that define each module-level name.
+    scope: dict[str, list[ast.stmt]] = field(default_factory=lambda: defaultdict(list))
+    always: list[ast.stmt] = field(default_factory=list)
+    stars: list[str] = field(default_factory=list)
+
+
+def is_standard(module: str) -> bool:
+    return module.split(".")[0] in sys.stdlib_module_names or module == IMPORTLIB
+
+
+def shake(
+    roots: list[tuple[str, str]],
+    sources: dict[str, str],
+    packages: set[str],
+    c_modules: dict[str, set[str]],
+) -> Shaken:
+    """Keep what ``roots``, pairs of a module and a name, need.
+
+    Args:
+        sources: Python source by module name
+        packages: names of the modules that are packages
+        c_modules: names defined by each module built into the interpreter
+    """
+    options = Options()
+    while True:
+        shaker = Shaker(sources, packages, c_modules, options)
+        shaker.run([*roots, *START_UP])
+        needed = shaker.options_needed()
+        if needed == options:
+            return shaker.outcome()
+        # The program looks at something that was left out: start again with it.
+        options = Options(
+            needed.docstrings or options.docstrings,
+            needed.annotations or options.annotations,
+            needed.dataclass_fields or options.dataclass_fields,
+        )
+        if options == shaker.modules.options:
+            return shaker.outcome()
+
+
+class Modules(dict[str, Module]):
+    """Modules by name, parsed when first used."""
+
+    def __init__(self, sources, packages, c_modules, options: Options):
+        super().__init__()
+        self.sources = sources
+        self.packages = packages
+        self.c_modules = c_modules
+        self.options = options
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.sources
+
+    def get(self, name, default=None):
+        return self[name] if name in self else default
+
+    def __missing__(self, name: str) -> Module:
+        tree = simplify(self.sources[name], self.options)
+        resolve_c_modules(tree, self.c_modules, self.sources)
+        module = self[name] = Module(name, name in self.packages, split_imports(tree))
+        index(module, module.tree.body)
+        return module
+
+
+def is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
+
+
+def bound_names(target: ast.expr) -> list[str] | None:
+    """Names bound by an assignment target, or None if it changes an object."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        groups = [bound_names(item) for item in target.elts]
+        return None if None in groups else [name for group in groups for name in group]
+    return None
+
+
+def subject(item: ast.stmt) -> str | None:
+    """The name that a statement such as ``del X`` or ``X.register(Y)`` is about.
+
+    It matters only if the name itself is kept.
+    """
+    match item:
+        case ast.Delete(targets=[ast.Name(id=name)]):
+            return name
+        case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="register"))):
+            return name
+    return None
+
+
+def index(module: Module, body: list[ast.stmt]) -> None:
+    for item in body:
+        if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
+            module.scope[item.name].append(item)
+        elif isinstance(item, (ast.Import, ast.ImportFrom)):
+            (alias,) = item.names
+            if alias.name == "*":
+                module.stars.append(absolute_name(module, item))
+                module.always.append(item)
+            elif getattr(item, "module", None) != "__future__":
+                module.scope[(alias.asname or alias.name).split(".")[0]].append(item)
+        elif isinstance(item, ast.Assign):
+            groups = [bound_names(target) for target in item.targets]
+            if None in groups:
+                module.always.append(item)
+            for name in (name for group in groups for name in group or []):
+                module.scope[name].append(item)
+        elif isinstance(item, (ast.AugAssign, ast.AnnAssign)) and isinstance(item.target, ast.Name):
+            module.scope[item.target.id].append(item)
+        elif name := subject(item):
+            module.scope[name].append(item)
+        elif isinstance(item, (ast.If, ast.Try)):
+            module.always.append(item)
+            for block in blocks(item):
+                index(module, block)
+        else:
+            module.always.append(item)
+
+
+def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources) -> None:
+    """Settle ``try: from _c_module import x`` / ``except ImportError``.
+
+    The outcome is known, so only the C version or only the Python version stays.
+    """
+
+    def absent(name: str) -> bool:
+        return name not in c_modules and MODULE_ALIASES.get(name, name) not in sources
+
+    def outcome(item: ast.Try) -> bool | None:
+        """Whether the imports work, or None if this is another kind of block."""
+        catches = [ast.unparse(handler.type or ast.Constant(None)) for handler in item.handlers]
+        expected = ("ImportError", "ModuleNotFoundError")
+        if item.finalbody or not catches or not all(
+            any(name in text for name in expected) for text in catches
+        ):
+            return None
+        for node in item.body:
+            if isinstance(node, ast.Import):
+                if any(absent(alias.name) for alias in node.names):
+                    return False
+                if not all(alias.name in c_modules for alias in node.names):
+                    return None
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                if absent(node.module):
+                    return False
+                if node.module not in c_modules:
+                    return None
+                present = c_modules[node.module]
+                if any(alias.name != "*" and alias.name not in present for alias in node.names):
+                    return False
+            else:
+                return None
+        return True
+
+    def settle(body: list[ast.stmt]) -> list[ast.stmt]:
+        settled = []
+        for item in body:
+            if isinstance(item, ast.Try) and (works := outcome(item)) is not None:
+                settled += settle(item.body + item.orelse if works else item.handlers[0].body)
+            else:
+                settled.append(item)
+        return [item for item in settled if not isinstance(item, ast.Pass)]
+
+    tree.body = settle(tree.body)
+    for node in ast.walk(tree):
+        if node is not tree and isinstance(getattr(node, "body", None), list):
+            node.body = settle(node.body) or [ast.Pass()]
+
+    # A definition is dead if a C version replaces it before anything uses it.
+    used_since: set[str] = set()
+    replaced: set[str] = set()
+    kept = []
+    for item in reversed(tree.body):
+        if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
+            if item.name in replaced and item.name not in used_since:
+                continue
+        elif isinstance(item, ast.ImportFrom) and item.module in c_modules:
+            for alias in item.names:
+                names = c_modules[item.module] if alias.name == "*" else {alias.asname or alias.name}
+                replaced |= names
+                used_since -= names
+        used_since |= names_used_at_import(item)
+        kept.append(item)
+    tree.body = kept[::-1]
+
+
+def names_used_at_import(item: ast.stmt) -> set[str]:
+    """Names that a module-level statement reads while the module loads."""
+    names = set()
+    stack: list[ast.AST] = [item]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        if isinstance(node, SCOPES):
+            stack += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+            stack += getattr(node, "decorator_list", [])
+        else:
+            stack += ast.iter_child_nodes(node)
+    return names
+
+
+def absolute_name(module: Module, item: ast.ImportFrom) -> str:
+    """The full name of the module that an import statement names."""
+    if not item.level:
+        return item.module or ""
+    parts = module.name.split(".")
+    parts = parts[: len(parts) - item.level + module.is_package]
+    return ".".join([*parts, *([item.module] if item.module else [])])
+
+
+class Shaker:
+    def __init__(self, sources, packages, c_modules, options: Options):
+        self.modules = Modules(sources, packages, c_modules, options)
+        self.live: set[int] = set()  # ids of the kept statements
+        self.live_modules: set[str] = set()
+        self.reasons: dict[str, str] = {}
+        self.current = "start"
+        self.attributes: set[str] = set()
+        # Methods waiting for someone to use their name.
+        self.waiting: dict[str, list] = defaultdict(list)
+        self.queue: list = []
+        self.missing: set[str] = set()  # imports of modules that are not in sources
+        self.reflection: set[tuple[str, int, str]] = set()
+        self.reads: set[str] = set()  # attributes that the program itself reads
+
+    # Finding what is reachable
+
+    def run(self, roots: list[tuple[str, str]]) -> None:
+        for module, name in roots:
+            self.use_module(module)
+            self.use_name(self.modules[module], name)
+        while self.queue:
+            node, module, local = self.queue.pop()
+            line = getattr(node, "lineno", "")
+            self.current = f"{module.name}.{getattr(node, 'name', '')}:{line}"
+            self._visit(node, module, local)
+
+    def options_needed(self) -> Options:
+        readers = self.modules["dataclasses"].scope if "dataclasses" in self.live_modules else {}
+        reads_fields = "__dataclass_fields__" in self.reads or any(
+            id(item) in self.live for name in FIELD_READERS for item in readers.get(name, [])
+        )
+        return Options(
+            docstrings="__doc__" in self.reads,
+            annotations=bool(self.reads & {"__annotations__", "__annotate__", *ANNOTATION_READERS}),
+            dataclass_fields=reads_fields,
+        )
+
+    def use_module(self, name: str) -> None:
+        name = MODULE_ALIASES.get(name, name)
+        parent = name.rpartition(".")[0]
+        if parent:
+            self.use_module(parent)
+        if name in self.live_modules:
+            return
+        module = self.modules.get(name)
+        if module is None:
+            self.missing.add(name)
+            self.reasons.setdefault(name, self.current)
+            return
+        self.live_modules.add(name)
+        self.reasons[name] = self.current
+        for item in module.always:
+            self._keep(item, module)
+
+    def use_name(self, module: Module, name: str) -> None:
+        self.use_module(module.name)
+        for item in module.scope.get(name, []):
+            self._keep(item, module)
+        if name not in module.scope:
+            for star in module.stars:
+                if star in self.modules:
+                    self.use_name(self.modules[star], name)
+
+    def use_attribute(self, name: str) -> None:
+        if name in self.attributes:
+            return
+        self.attributes.add(name)
+        for item, module in self.waiting.pop(name, []):
+            self._keep(item, module)
+
+    def _keep(self, item: ast.stmt, module: Module) -> None:
+        if id(item) not in self.live:
+            self.live.add(id(item))
+            self.queue.append((item, module, {}))
+
+    def _note(self, node: ast.AST, module: Module, local) -> None:
+        """Remember what the program itself, not the standard library, looks at."""
+        if is_standard(module.name):
+            return
+        match node:
+            case ast.Attribute(attr=name, ctx=ast.Load()):
+                self.reads.add(name)
+                if name == "__dict__":
+                    self.reflection.add((module.name, node.lineno, name))
+            case ast.Name(id=name) if name in ANNOTATION_READERS and name not in local:
+                self.reads.add(name)
+            case ast.Call(func=ast.Name(id=name)) if name in REFLECTION and name not in local:
+                self.reflection.add((module.name, node.lineno, f"{name}()"))
+
+    def _visit(self, node: ast.AST, module: Module, local: dict[str, str | None]) -> None:
+        """Follow the references in ``node``. ``local`` maps the names of the
+        enclosing functions to the module they stand for, or to None."""
+        self._note(node, module, local)
+        if isinstance(node, (ast.If, ast.Try)) and any(node is item for item in module.always):
+            # Statements in the branches are kept or dropped one by one.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ExceptHandler):
+                    if child.type:
+                        self._visit(child.type, module, local)
+                elif isinstance(child, ast.expr):
+                    self._visit(child, module, local)
+            return
+        if isinstance(node, ast.ClassDef):
+            self._visit_class(node, module, local)
+            return
+        if isinstance(node, SCOPES):
+            self._visit_function(node, module, local)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            self._visit_import(node, module)
+            return
+        if isinstance(node, ast.Name):
+            if node.id not in local:
+                self.use_name(module, node.id)
+        elif isinstance(node, ast.Global):
+            for name in node.names:
+                self.use_name(module, name)
+        elif isinstance(node, ast.Attribute):
+            target = self._module_of(node.value, module, local)
+            if target is None:
+                self.use_attribute(node.attr)
+            elif target in self.modules:
+                self.use_name(self.modules[target], node.attr)
+                if f"{target}.{node.attr}" in self.modules:
+                    self.use_module(f"{target}.{node.attr}")
+                self.use_module(target)
+            else:
+                self.use_attribute(node.attr)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value.isidentifier():
+                self.use_attribute(node.value)
+        elif isinstance(node, ast.keyword) and node.arg:
+            self.use_attribute(node.arg)
+        elif isinstance(node, ast.MatchClass):
+            for name in node.kwd_attrs:
+                self.use_attribute(name)
+        for child in ast.iter_child_nodes(node):
+            self._visit(child, module, local)
+
+    def _module_of(self, node: ast.expr, module: Module, local) -> str | None:
+        """The module that an expression certainly stands for, if any."""
+        if isinstance(node, ast.Name):
+            if node.id in local:
+                return local[node.id]
+            return self._imported_module(module, node.id)
+        if isinstance(node, ast.Attribute):
+            parent = self._module_of(node.value, module, local)
+            if parent in self.modules:
+                # Such as ``path`` in ``os``, which is really ``posixpath``.
+                if target := self._imported_module(self.modules[parent], node.attr):
+                    return target
+            if parent and f"{parent}.{node.attr}" in self.modules:
+                return f"{parent}.{node.attr}"
+        return None
+
+    def _imported_module(self, module: Module, name: str) -> str | None:
+        """The module that a name at the top of ``module`` always stands for."""
+        items = [item for item in module.scope.get(name, []) if not subject(item)]
+        targets = {
+            self._import_target(item, module)
+            for item in items
+            if isinstance(item, (ast.Import, ast.ImportFrom))
+        }
+        return targets.pop() if len(items) == len(targets) == 1 else None
+
+    def _import_target(self, item, module: Module) -> str | None:
+        (alias,) = item.names
+        if isinstance(item, ast.Import):
+            name = alias.name if alias.asname else alias.name.split(".")[0]
+        else:
+            name = f"{absolute_name(module, item)}.{alias.name}"
+            if name not in self.modules and MODULE_ALIASES.get(name) is None:
+                return None
+        return MODULE_ALIASES.get(name, name)
+
+    def _visit_import(self, item, module: Module) -> None:
+        (alias,) = item.names
+        if isinstance(item, ast.Import):
+            self.use_module(alias.name)
+            return
+        source = absolute_name(module, item)
+        source = MODULE_ALIASES.get(source, source)
+        self.use_module(source)
+        if alias.name == "*":
+            return
+        if not is_standard(module.name) and alias.name in ANNOTATION_READERS:
+            self.reads.add(alias.name)
+        if f"{source}.{alias.name}" in self.modules:
+            self.use_module(f"{source}.{alias.name}")
+        elif source in self.modules:
+            self.use_name(self.modules[source], alias.name)
+        else:
+            self.use_attribute(alias.name)
+
+    def _visit_class(self, node: ast.ClassDef, module: Module, local) -> None:
+        for item in [*node.decorator_list, *node.bases, *node.keywords]:
+            self._visit(item, module, local)
+        for item in node.body:
+            if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
+                if is_dunder(item.name) or item.name in self.attributes or local:
+                    self._keep_inside(item, module, local)
+                else:
+                    self.waiting[item.name].append((item, module))
+            else:
+                self._visit(item, module, local)
+                self.live.add(id(item))
+                # Such as ``size = property(_get_size)``.
+                for part in ast.walk(item):
+                    if isinstance(part, ast.Name):
+                        self.use_attribute(part.id)
+
+    def _keep_inside(self, item: ast.stmt, module: Module, local) -> None:
+        """Keep a member of a class, which can use the names around the class."""
+        if id(item) not in self.live:
+            self.live.add(id(item))
+            self.queue.append((item, module, local))
+
+    def _visit_function(self, node, module: Module, local) -> None:
+        arguments = node.args
+        for item in [*arguments.defaults, *arguments.kw_defaults]:
+            if item:
+                self._visit(item, module, local)
+        for item in getattr(node, "decorator_list", []):
+            self._visit(item, module, local)
+        inner = dict(local)
+        for argument in ast.walk(arguments):
+            if isinstance(argument, ast.arg):
+                inner[argument.arg] = None
+                if argument.annotation:
+                    self._visit(argument.annotation, module, local)
+        if getattr(node, "returns", None):
+            self._visit(node.returns, module, local)
+        shared: set[str] = set()
+        imported: dict[str, str | None] = {}
+        body = node.body if isinstance(node.body, list) else [node.body]
+        for item in own_nodes(body):
+            if isinstance(item, ast.Global):
+                shared.update(item.names)
+            elif isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                inner[item.id] = None
+            elif isinstance(item, (*FUNCTIONS, ast.ClassDef)):
+                inner[item.name] = None
+            elif isinstance(item, ast.ExceptHandler) and item.name:
+                inner[item.name] = None
+            elif isinstance(item, (ast.MatchAs, ast.MatchStar)) and item.name:
+                inner[item.name] = None
+            elif isinstance(item, ast.MatchMapping) and item.rest:
+                inner[item.rest] = None
+            elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                (alias,) = item.names
+                bound = (alias.asname or alias.name).split(".")[0]
+                imported[bound] = self._import_target(item, module)
+        for name in shared:
+            inner.pop(name, None)
+        inner.update(imported)
+        for item in body:
+            self._visit(item, module, inner)
+
+    # Writing the result
+
+    def outcome(self) -> Shaken:
+        removed: set[str] = set()
+        modules = {}
+        for name in sorted(self.live_modules):
+            module = self.modules[name]
+            removed |= self._removed_names(module)
+            self._trim_all(module)
+            module.tree.body = self._filter(module.tree.body)
+            modules[name] = ast.fix_missing_locations(module.tree)
+        removed |= {
+            part for name in self.modules.sources if name not in modules for part in (name, name.rpartition(".")[2])
+        }
+        packages = self.modules.packages & modules.keys()
+        notes = [f"{module}:{line} {what}" for module, line, what in sorted(self.reflection)]
+        return Shaken(modules, packages, self.missing, removed, notes, self.reasons)
+
+    def _removed_names(self, module: Module) -> set[str]:
+        names = {
+            name
+            for name, items in module.scope.items()
+            if not any(id(item) in self.live for item in items)
+        }
+        for node in ast.walk(module.tree):
+            if isinstance(node, ast.ClassDef):
+                names |= {
+                    item.name
+                    for item in node.body
+                    if isinstance(item, (*FUNCTIONS, ast.ClassDef)) and id(item) not in self.live
+                }
+        return names
+
+    def _trim_all(self, module: Module) -> None:
+        """``import *`` reads every name in ``__all__``, so it cannot name lost ones."""
+        for item in module.scope.get("__all__", []):
+            value = getattr(item, "value", None)
+            if isinstance(value, (ast.List, ast.Tuple)):
+                value.elts = [
+                    element
+                    for element in value.elts
+                    if not isinstance(element, ast.Constant)
+                    or element.value not in module.scope
+                    or any(id(part) in self.live for part in module.scope[element.value])
+                ]
+
+    def _filter(self, body: list[ast.stmt]) -> list[ast.stmt]:
+        kept = []
+        for item in body:
+            if isinstance(item, ast.ImportFrom) and item.module == "__future__":
+                if self.modules.options.annotations:
+                    kept.append(item)
+                continue
+            if isinstance(item, (ast.If, ast.Try)):
+                for block in blocks(item):
+                    block[:] = self._filter(block)
+                if not any(blocks(item)):
+                    if isinstance(item, ast.If) and may_have_effects(item.test):
+                        kept.append(ast.Expr(item.test))
+                    continue
+                for block in blocks(item):
+                    if not block and block is not item.orelse:
+                        if block is not getattr(item, "finalbody", None):
+                            block.append(ast.Pass())
+                kept.append(item)
+            elif id(item) in self.live:
+                for part in ast.walk(item):
+                    if isinstance(part, ast.ClassDef):
+                        part.body = [
+                            member
+                            for member in part.body
+                            if id(member) in self.live
+                            or not isinstance(member, (*FUNCTIONS, ast.ClassDef))
+                        ] or [ast.Pass()]
+                    elif isinstance(part, FUNCTIONS) and not part.body:
+                        part.body = [ast.Pass()]
+                kept.append(item)
+        return kept
+
+
+def may_have_effects(node: ast.expr) -> bool:
+    return any(isinstance(part, (ast.Call, ast.NamedExpr, ast.Await)) for part in ast.walk(node))
+
+
+def blocks(item: ast.If | ast.Try) -> list[list[ast.stmt]]:
+    if isinstance(item, ast.If):
+        return [item.body, item.orelse]
+    return [item.body, *(handler.body for handler in item.handlers), item.orelse, item.finalbody]
+
+
+def split_imports(tree: ast.Module) -> ast.Module:
+    """Give every imported name a statement of its own."""
+
+    class Split(ast.NodeTransformer):
+        def visit_Import(self, node):
+            return [ast.copy_location(ast.Import([alias]), node) for alias in node.names]
+
+        def visit_ImportFrom(self, node):
+            return [
+                ast.copy_location(ast.ImportFrom(node.module, [alias], node.level), node)
+                for alias in node.names
+            ]
+
+    return Split().visit(tree)

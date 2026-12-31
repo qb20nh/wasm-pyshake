@@ -1,0 +1,55 @@
+import ast
+import marshal
+
+import pytest
+from shaking import shaken
+
+from wasm_pyshake.bundle import bloom, bloom_has, pack, read_sources, unpack
+
+
+def test_bloom_has_every_removed_name():
+    names = shaken("import json\ndef run(x): return json.loads(x)").removed
+    assert len(names) > 1000
+    made = bloom(names)
+    assert all(bloom_has(made, name) for name in names)
+    assert len(made) <= 4 + len(names) * 10 // 8 + 1
+
+
+def test_bloom_false_positives_below_two_percent():
+    made = bloom({f"name_{i}" for i in range(3000)})
+    assert sum(bloom_has(made, f"other_{i}") for i in range(10_000)) < 200
+
+
+def test_empty_bloom_has_nothing():
+    assert not bloom_has(bloom(set()), "a")
+
+
+def test_pack_round_trip():
+    trees = {"a": ast.parse("x = 1\nassert x"), "p": ast.parse(""), "p.b": ast.parse("y = 'é'")}
+    modules = unpack(pack(trees, {"p"}))
+    assert [(name, package) for name, package, _ in modules] == [("a", 0), ("p", 1), ("p.b", 0)]
+    scope = {}
+    exec(marshal.loads(modules[2][2]), scope)
+    assert scope["y"] == "é"
+
+
+def test_pack_keeps_asserts():
+    ((_, _, data),) = unpack(pack({"a": ast.parse("assert x > 1")}, set()))
+    with pytest.raises(AssertionError):
+        exec(marshal.loads(data), {"x": 1})
+
+
+def test_pack_drops_line_tables_but_keeps_first_lines():
+    ((_, _, data),) = unpack(pack({"a": ast.parse("\n\ndef f():\n    return 1")}, set()))
+    code = marshal.loads(data)
+    (function,) = [item for item in code.co_consts if hasattr(item, "co_code")]
+    assert (code.co_linetable, function.co_linetable, function.co_firstlineno) == (b"", b"", 3)
+
+
+def test_read_sources_names_modules_and_prefers_later_folders(tmp_path):
+    for path, text in {"one/a.py": "1", "one/p/__init__.py": "", "one/p/c.py": "2", "two/a.py": "3", "one/not-a-module.py": ""}.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    sources, packages = read_sources([tmp_path / "one", tmp_path / "two"])
+    assert sources == {"a": "3", "p": "", "p.c": "2"}
+    assert packages == {"p"}

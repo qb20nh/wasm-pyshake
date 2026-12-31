@@ -11,7 +11,10 @@ dependencies = ["hypothesis>=6.179"]
 wasm-pyshake = "wasm_pyshake.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=9"]
+dev = [
+    "pytest>=9",
+    "pytest-xdist>=3.9.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -19,5 +22,5 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not slow'"
+addopts = "-m 'not slow' -n auto"
 markers = ["slow: builds WebAssembly; run with -m slow and WASM_PYSHAKE_WORK set"]
