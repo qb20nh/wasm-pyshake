@@ -12,6 +12,8 @@ from wasm_pyshake.build import Result
 
 # What a browser loads first, and what it loads when code is missing.
 FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "exact.js", "marshal.js"]
+# The share of inputs that needs the full build from which the small one is of little use.
+MANY = 0.1
 FALLBACK = ["full.wasm", "full.bin"]
 
 
@@ -57,6 +59,11 @@ def write_report(
             "This is not a proof: it is about inputs as the strategies draw them, and the inputs of "
             "real users can differ.",
         ]
+        if result.failures > result.trials * MANY:
+            lines += [
+                "That is a lot, and each of them loads the full build. More --rounds and --samples can "
+                "help, and so can a build without --exact, which keeps data that other inputs can read.",
+            ]
     for title, items in [
         ("Branches that no input reached", result.unreached),
         ("Code that looks up names by itself, which may not notice missing ones", reflection),

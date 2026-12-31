@@ -96,6 +96,7 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
     waiting = [
         *saved,
         *sampler.covering(settings.limit, seed=0),
+        *sampler.sweeping(),
         *sampler.varied(settings.samples // 4),
         *islice(sampler.independent(0), settings.samples),
     ]

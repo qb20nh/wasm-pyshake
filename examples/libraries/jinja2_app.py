@@ -27,7 +27,7 @@ ITEM = st.fixed_dictionaries({
 })  # fmt: skip
 
 
-@entry(title=st.text(max_size=20), items=st.lists(ITEM, max_size=8))
+@entry(title=st.text(st.characters(max_codepoint=0x24F), max_size=20), items=st.lists(ITEM, max_size=8))
 def page(title, items):
     environment = Environment(loader=DictLoader(TEMPLATES), autoescape=True)
     return environment.get_template("page.html").render(title=title, items=items)

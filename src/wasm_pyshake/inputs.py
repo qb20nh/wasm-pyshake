@@ -9,12 +9,19 @@ from itertools import product
 
 from hypothesis import HealthCheck, Phase, given, settings
 from hypothesis import strategies as st
+from hypothesis.control import BuildContext
+from hypothesis.errors import UnsatisfiedAssumption
+from hypothesis.internal.conjecture.data import ConjectureData, StopTest
 from hypothesis.statistics import collector
 
 from wasm_pyshake.entry import Entry
 
 # How many random bytes Hypothesis gets for one input.
 ENTROPY = 8192
+# Tables about characters have an entry for each. Up to this one, all are tried.
+CHARACTERS = 0x250
+# How long a text to put them in, if longer ones are allowed too.
+WINDOW = 16
 PLAIN = (type(None), bool, int, float, str, bytes)
 # What Hypothesis says once it has generated everything that a strategy allows.
 EXHAUSTED = "nothing left to do"
@@ -40,6 +47,14 @@ def check(value: object) -> None:
             check(item)
     elif kind not in PLAIN:
         raise TypeError(f"An entry function cannot take a value of type {kind.__name__}")
+
+
+def windows(letters: list[str], size: int) -> Iterator[str]:
+    """Texts of this size. Each letter of ASCII starts one, and each other one is in one."""
+    near, far = [c for c in letters if c < "\x80"], [c for c in letters if c >= "\x80"]
+    for own, step in (near, 1), (far, size):
+        for start in range(0, len(own), step):
+            yield "".join(own[(start + i) % len(own)] for i in range(size))
 
 
 class Sampler:
@@ -86,6 +101,42 @@ class Sampler:
         drawn: list[tuple] = []
         self._test(st.tuples(*self.strategies), drawn, count)()
         return [self._named(value) for value in drawn]
+
+    def sweeping(self, attempts: int = 200) -> list[dict]:
+        """Inputs that have each character of the usual scripts in each place for text.
+
+        A program that looks up characters in a table can work for all others without
+        reading what it has for this one. So being near is not enough.
+        """
+        seen = set()
+        inputs = []
+        source = random.Random(0)
+        for _ in range(attempts):
+            data = ConjectureData(random=random.Random(source.random()))
+            if self._draw(data) is None:
+                continue
+            for place, node in enumerate(data.nodes):
+                if node.type != "string" or not node.constraints["max_size"]:
+                    continue
+                least, most = node.constraints["min_size"], node.constraints["max_size"]
+                alphabet = node.constraints["intervals"]
+                if (kind := (alphabet, least, most)) in seen:
+                    continue
+                seen.add(kind)
+                letters = [chr(n) for start, end in alphabet.intervals for n in range(start, min(end + 1, CHARACTERS))]
+                size = max(least, min(most, WINDOW))
+                for text in windows(letters, size):
+                    choices = [*data.choices[:place], text, *data.choices[place + 1 :]]
+                    if (value := self._draw(ConjectureData.for_choices(choices))) is not None:
+                        inputs.append(value)
+        return inputs
+
+    def _draw(self, data: ConjectureData) -> dict | None:
+        try:
+            with BuildContext(data, is_final=False, wrapped_test=lambda: None):
+                return self._named(data.draw(st.tuples(*self.strategies)))
+        except (StopTest, UnsatisfiedAssumption):
+            return None
 
     def exhaustive(self, limit: int) -> list[dict] | None:
         """Every possible input, or None if there are more than ``limit``."""

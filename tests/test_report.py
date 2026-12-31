@@ -31,3 +31,11 @@ def test_report_of_a_complete_check_has_no_bound(tmp_path):
     files(tmp_path)
     text = write_report(tmp_path, Result(rounds=1, complete=15, inputs=15), reflection=[], absent=set(), modules=3, audit=AUDIT)
     assert "All 15 possible inputs" in text and "not a proof" not in text and "%" not in text
+
+
+def test_report_tells_what_to_do_about_many_failures(tmp_path):
+    files(tmp_path)
+    for failures, advice in ((30, True), (1, False)):
+        result = Result(rounds=2, trials=100, failures=failures)
+        text = write_report(tmp_path, result, reflection=[], absent=set(), modules=3, audit=AUDIT)
+        assert ("without --exact" in text) == advice

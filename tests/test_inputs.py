@@ -64,3 +64,25 @@ def test_encode_rejects_what_javascript_cannot_send(value):
     expected = "Path" if isinstance(value, Path) else name[type(value)]
     with pytest.raises(TypeError, match=expected):
         encode({"x": value})
+
+
+def test_sweeping_puts_each_character_first_somewhere():
+    found = sampler(names=st.lists(st.text(max_size=8).map(lambda text: f"<{text}>"), max_size=3), n=st.integers()).sweeping()
+    first = {name[1] for item in found for name in item["names"]}
+    inside = {letter for item in found for name in item["names"] for letter in name[2:-1]}
+    every = {chr(code) for code in range(128)}
+    assert every <= first and every <= inside
+    assert {chr(code) for code in range(128, 0x250)} <= first | inside
+    assert all(len(name) <= 10 for item in found for name in item["names"])
+    assert len(found) < 1000
+
+
+def test_sweeping_stays_inside_the_alphabet():
+    found = sampler(a=st.text("xyz", min_size=2, max_size=4), b=st.text("äß", max_size=1)).sweeping()
+    assert {letter for item in found for letter in item["a"]} == set("xyz")
+    assert {item["b"] for item in found} >= {"ä", "ß"}
+    assert all(2 <= len(item["a"]) <= 4 for item in found)
+
+
+def test_sweeping_needs_text():
+    assert sampler(x=st.integers()).sweeping() == []
