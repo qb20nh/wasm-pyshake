@@ -282,3 +282,21 @@ def test_functions_that_are_only_looked_at_are_found_at_once(toolchain, built, t
     (found,) = small.measure()
     assert found.result == "handler_aTruehandler_b"
     assert not [what for what in learned if "handler" in what]
+
+
+def test_import_star_goes_on_without_names_that_nothing_uses(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("star")
+    (folder / "tools.py").write_text(
+        "def a(): return 'a'\ndef b(): return 'b'\ndef c(): return 'c'\n__all__ = sorted({'a', 'b', 'c'})\n"
+    )
+    (folder / "star_app.py").write_text(
+        "import tools\nfrom tools import *\ndef run(x): return a() if x < 2 else eval('c' + '()', globals()) if x < 3 else getattr(tools, 'b' + '')()\n"
+    )
+    whole = build_whole(toolchain, Entry("star_app", "run", None, {}), [folder], [], folder / "out")
+    small = SmallBuild(toolchain, whole)
+    small.add([{"x": 1}])
+    assert [item.result for item in small.measure()] == ["a"]
+    assert not small.names & {"a", "b", "c"}
+    small.write(insurance=0)
+    found = small.run([{"x": 1}, {"x": 2}, {"x": 3}], full=True)
+    assert [(item.result, bool(item.missing)) for item in found] == [("a", False), ("c", True), ("b", True)]

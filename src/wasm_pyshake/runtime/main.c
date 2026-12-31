@@ -77,6 +77,9 @@ static int importing(void) {
     return result;
 }
 
+/* 1 while ``import *`` looks for a name, and 2 if that was left out: see cpython.py. */
+int pyshake_star;
+
 /* Stop if ``name`` was left out, so that JavaScript can use the full build. The
  * program could otherwise go on without it. bundle.py makes the filter. */
 void pyshake_missing(PyObject *name) {
@@ -94,7 +97,9 @@ void pyshake_missing(PyObject *name) {
     for (int i = 0; i < 7 && found; i++, place += step) {
         found = filter[8 + place % bits / 8] >> (place % bits % 8) & 1;
     }
-    if (found && ran) {
+    if (pyshake_star == 1) {
+        pyshake_star = found ? 2 : 0;
+    } else if (found && ran) {
         /* Collect all of them, instead of stopping at the first. */
         if (!importing()) {
             PyDict_SetItem(ran, name, Py_None);

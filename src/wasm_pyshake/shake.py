@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import ast
 import builtins
+import gc
 import importlib
+import pickle
 import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Set
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, cached_property, partial, wraps
 
 from wasm_pyshake.simplify import (
     FUNCTIONS,
@@ -74,7 +76,7 @@ class Module:
     is_package: bool
     tree: ast.Module
     # The statements that define each module-level name.
-    scope: dict[str, list[ast.stmt]] = field(default_factory=lambda: defaultdict(list))
+    scope: dict[str, list[ast.stmt]] = field(default_factory=partial(defaultdict, list))
     always: list[ast.stmt] = field(default_factory=list)
     stars: list[str] = field(default_factory=list)
 
@@ -83,6 +85,23 @@ def is_standard(module: str) -> bool:
     return module.split(".")[0] in sys.stdlib_module_names or module == IMPORTLIB
 
 
+def without_collector(function):
+    """Millions of small objects are made and all stay, so looking for unused ones only takes time."""
+
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if not gc.isenabled():
+            return function(*args, **kwargs)
+        gc.disable()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            gc.enable()
+
+    return wrapped
+
+
+@without_collector
 def shake(
     roots: list[tuple[str, str]],
     sources: dict[str, str],
@@ -137,6 +156,10 @@ def shake(
             return shaker.outcome()
 
 
+# The last form of each module, as bytes because shaking changes it.
+_ready: dict[tuple, tuple] = {}
+
+
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
@@ -159,6 +182,27 @@ class Modules(dict[str, Module]):
         return self[name] if name in self else default
 
     def __missing__(self, name: str) -> Module:
+        # A build shakes the same code many times, and little changes in between.
+        kind = (name, self.options, self.named, self.ran is None)
+        key = self.parts.get(name)
+        ready, *made_from = _ready.get(kind, (None, None, None, None))
+        if ready and made_from[0] is self.sources and made_from[1] is self.c_modules and made_from[2] == key:
+            module = self[name] = pickle.loads(ready)
+            return module
+        module = self[name] = self._make(name)
+        _ready[kind] = (pickle.dumps(module, 5), self.sources, self.c_modules, key)
+        return module
+
+    @cached_property
+    def parts(self) -> dict[str, tuple[set, ...]]:
+        """What is known about the functions of each module."""
+        parts = defaultdict(lambda: (set(), set(), set(), set()))
+        for number, known in enumerate((self.ran or (), self.lines, self.docs, self.looked_at)):
+            for item in known:
+                parts[item[0]][number].add(item)
+        return dict(parts)
+
+    def _make(self, name: str) -> Module:
         tree = simplify(self.sources[name], self.options)
         resolve_c_modules(tree, self.c_modules, self.sources)
         if not (self.ran is None and self.options.docstrings):
@@ -166,7 +210,7 @@ class Modules(dict[str, Module]):
         if self.ran is not None and name != IMPORTLIB:
             ast.fix_missing_locations(tree)
             empty_unused(tree, name, self.ran, self.lines, self.named, self.looked_at)
-        module = self[name] = Module(name, name in self.packages, split_imports(tree))
+        module = Module(name, name in self.packages, split_imports(tree))
         index(module, module.tree.body)
         if not is_standard(name):
             module.always += imports_for_effect(module, self.sources[name])

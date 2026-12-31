@@ -33,7 +33,9 @@ SIGNALS = """
 static int _Py_emscripten_signal_clock = 1;
 """
 # main.c defines this function. It does not return if a build left out the name.
-MISSING = "struct _object; void pyshake_missing(struct _object *name);\n"
+# While ``import *`` looks for a name, ``pyshake_star`` is 1. main.c makes it 2 if
+# the name was left out.
+MISSING = "extern int pyshake_star;\nstruct _object; void pyshake_missing(struct _object *name);\n"
 # Loops of references go away when the runtime resets its memory after a call.
 # This looks for them only if a single call needs very much of it.
 COLLECT_LATE = """
@@ -118,8 +120,31 @@ def edits(folder: Path) -> dict[str, str]:
         "    attr = _PyObject_GenericGetAttrWithDict((PyObject *)m, name, NULL, suppress);\n"
         "    if (attr) {\n        return attr;\n    }\n    pyshake_missing(name);\n",
     )
+    # ``import *`` goes on without them. Only using one later has to stop.
+    stars = replace_once(
+        MISSING + read("Python/intrinsics.c"),
+        "        value = PyObject_GetAttr(v, name);\n        if (value == NULL)\n",
+        "        pyshake_star = 1;\n"
+        "        value = PyObject_GetAttr(v, name);\n"
+        "        int left_out = pyshake_star == 2;\n"
+        "        pyshake_star = 0;\n"
+        "        if (value == NULL && left_out) {\n"
+        "            _PyErr_Clear(tstate);\n"
+        "            Py_DECREF(name);\n"
+        "            continue;\n"
+        "        }\n"
+        "        if (value == NULL)\n",
+    )
+    evaluation = replace_once(
+        MISSING + read("Python/ceval.c"),
+        "    obj_str = PyUnicode_AsUTF8(obj);\n    if (!obj_str)\n        return;\n\n    _PyErr_Format(tstate, exc, format_str, obj_str);\n",
+        "    if (exc == PyExc_NameError) pyshake_missing(obj);\n"
+        "    obj_str = PyUnicode_AsUTF8(obj);\n    if (!obj_str)\n        return;\n\n    _PyErr_Format(tstate, exc, format_str, obj_str);\n",
+    )
     return {
         "Objects/moduleobject.c": modules,
+        "Python/ceval.c": evaluation,
+        "Python/intrinsics.c": stars,
         "Python/bltinmodule.c": builtins,
         "Python/codecs.c": codecs,
         "Python/pylifecycle.c": lifecycle,

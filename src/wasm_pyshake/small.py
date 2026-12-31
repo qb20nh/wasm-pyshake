@@ -31,7 +31,7 @@ REPORTERS = {"pyshake_stop", "pyshake_left_out"}
 # How often to look for more unused code, which each optimisation can uncover.
 PASSES = 3
 # How often to look for what else the inputs need, and how many of them look first.
-ATTEMPTS = 30
+ATTEMPTS = 200
 SCOUTS = 16
 FULL = ("full.wasm", "full.bin")
 SMALL = ("runtime.wasm", "app.bin")
@@ -175,7 +175,7 @@ class SmallBuild:
     def _find_functions(self) -> None:
         """Note the Python functions that run, and the names that the program makes up."""
         self._shake(None)
-        for _ in range(20):
+        for _ in range(ATTEMPTS):
             found = run(self.folder, (self.source, "candidate.bin"), self.new, functions=True)
             self.functions |= found.functions
             self.lines |= found.lines

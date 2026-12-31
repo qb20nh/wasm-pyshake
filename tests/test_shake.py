@@ -1,7 +1,10 @@
 import ast
 
 import pytest
-from shaking import assert_same, outcomes, shaken
+from shaking import assert_same, outcomes, shaken, stdlib
+
+from wasm_pyshake.shake import shake
+from wasm_pyshake.simplify import simplify
 
 
 def text(result, module="app"):
@@ -755,3 +758,29 @@ def test_classes_that_are_only_found_as_subclasses_stay():
         class Circle(Base): pass
     """)
     assert "hypothesis" not in text(result)
+
+
+def test_shaking_again_reuses_what_it_worked_out(monkeypatch):
+    sources = {"app": "import other\ndef go(): return other.one()\n", "other": "def one(): return 1\ndef two(): return 2\n"}
+    ran = {("app", "go", 2), ("other", "one", 1)}
+    given = stdlib()[0] | sources
+    read = []
+    c_modules = {}
+
+    def noted(source, options):
+        read.append(source)
+        return simplify(source, options)
+
+    monkeypatch.setattr("wasm_pyshake.shake.simplify", noted)
+
+    def texts(ran):
+        found = shake([("app", "go")], given, set(), c_modules, ran=ran).modules
+        return {name: ast.unparse(found[name]) for name in ("app", "other")}
+
+    first = texts(ran)
+    read.clear()
+    assert texts(ran) == first
+    assert not {*sources.values()} & {*read}
+    # Only the module where something else ran is worked out again.
+    assert "return 1" not in texts(ran - {("other", "one", 1)})["other"]
+    assert {*sources.values()} & {*read} == {sources["other"]}
