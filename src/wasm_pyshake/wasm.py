@@ -77,6 +77,47 @@ def custom_sections(wasm: bytes) -> dict[str, bytes]:
     return found
 
 
+def function_names(wasm: bytes) -> dict[int, str]:
+    """Names by number, from the section for debuggers."""
+    names = {}
+    body = custom_sections(wasm).get("name", b"")
+    reader = Reader(body)
+    while reader.position < len(body):
+        kind, size = reader.byte(), reader.unsigned()
+        end = reader.position + size
+        if kind == 1:
+            for _ in range(reader.unsigned()):
+                number = reader.unsigned()
+                names[number] = reader.text()
+        reader.position = end
+    return names
+
+
+def imported_functions(wasm: bytes) -> int:
+    for number, body in sections(wasm):
+        if number == 2:
+            reader = Reader(body)
+            count = 0
+            for _ in range(reader.unsigned()):
+                reader.text(), reader.text()
+                kind = reader.byte()
+                if kind == 0:
+                    count += 1
+                    reader.unsigned()
+                elif kind == 3:
+                    reader.byte(), reader.byte()
+                elif kind == 4:
+                    reader.byte(), reader.unsigned()
+                else:  # a table or a memory
+                    if kind == 1:
+                        reader.byte()
+                    if reader.unsigned() & 1:
+                        reader.unsigned()
+                    reader.unsigned()
+            return count
+    return 0
+
+
 def join(parts: list[tuple[int, bytes]]) -> bytes:
     header = b"\0asm\1\0\0\0"
     return header + b"".join(bytes([n]) + unsigned(len(body)) + body for n, body in parts)

@@ -6,6 +6,7 @@ import json
 import subprocess
 import tempfile
 from collections import defaultdict
+from collections.abc import Set
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("blocks.js")
@@ -42,22 +43,30 @@ def constants(wasm: Path) -> list[int]:
     return _numbers("constants", wasm)
 
 
-def insure(owners: list[int], early: bytes, marks: bytes, limit: int = 150) -> bytes:
+def insure(
+    owners: list[int],
+    early: bytes,
+    marks: bytes,
+    limit: int = 150,
+    always: Set[int] = frozenset(),
+) -> bytes:
     """Mark more blocks, which other inputs are likely to need.
 
     Args:
         early: marks from the first few inputs
         marks: marks from all inputs
         limit: how many blocks without a mark a function can have to stay whole
+        always: functions that stay whole
     """
     places = defaultdict(list)
     for place, owner in enumerate(owners):
         places[owner].append(place)
     result = bytearray(marks[: len(owners)])
-    for own in places.values():
+    for owner, own in places.items():
         ran = [place for place in own if marks[place]]
         late = any(not early[place] for place in ran)
-        if ran and (late or len(own) - len(ran) <= limit):
+        few = len(own) - len(ran) <= limit
+        if owner in always or (ran and (late or few)):
             for place in own:
                 result[place] = 1
     return bytes(result)

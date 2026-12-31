@@ -1,12 +1,12 @@
 import pytest
 
-from wasm_pyshake.link import program_source
+from wasm_pyshake.link import module_table
 from wasm_pyshake.recipes import replace_body, replace_once
 
-def test_program_source_names_everything_once():
-    text = program_source("app", "greet", {"math": "PyInit_math", "builtins": "NULL", "PIL._a": "PyInit__a"})
+def test_module_table_names_everything_once():
+    text = module_table({"math": "PyInit_math", "builtins": "NULL", "PIL._a": "PyInit__a"})
     assert text.count("PyInit_math") == 2 and "extern PyObject *NULL" not in text
-    assert '{"PIL._a", PyInit__a}' in text and '"greet"' in text
+    assert '{"PIL._a", PyInit__a}' in text
 
 
 def test_replace_body_wants_exactly_one_function():

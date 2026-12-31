@@ -38,7 +38,7 @@ def test_space_shooter_matches_python(shooter, format, app):
         {"data": make(*graph), "strategy": strategy, "format": format, "seed": graph[-1]}
         for graph, strategy in [((52, 4, 0, 1), "random"), ((1, 0, 0, 2), "row"), ((30, 2, 0.8, 2**32 - 1), "column")]
     ]
-    for actual, item in zip(run(out, "whole.wasm", app, inputs), inputs, strict=True):
+    for actual, item in zip(run(out, ("whole.wasm", app), inputs).outcomes, inputs, strict=True):
         wanted = expected(entry, item)
         assert (actual.error, wanted.error) == (None, None)
         assert same(actual.result, wanted.result)

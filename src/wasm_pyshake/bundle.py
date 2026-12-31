@@ -66,6 +66,7 @@ def without_line_tables(code: CodeType) -> CodeType:
 
 
 def pack(
+    entry: tuple[str, str],
     modules: dict[str, ast.Module],
     packages: Set[str],
     removed: Set[str] = frozenset(),
@@ -73,11 +74,12 @@ def pack(
 ) -> bytes:
     """All modules in one file, which main.c reads.
 
-    It has a filter of the ``removed`` names, which does not have the ``absent``
-    ones by accident. Then follow the number of modules, and for each a name, its code size (negative for a
+    It has the module and name of the entry function, and a filter of the
+    ``removed`` names, which does not have the ``absent`` ones by accident. Then follow the number of modules, and for each a name, its code size (negative for a
     package) and its code. Numbers have four bytes.
     """
-    result = bloom(removed, absent) + struct.pack("<i", len(modules))
+    result = b"".join(name.encode() + b"\0" for name in entry)
+    result += bloom(removed, absent) + struct.pack("<i", len(modules))
     for name, tree in modules.items():
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
         data = marshal.dumps(without_line_tables(code))
@@ -88,8 +90,9 @@ def pack(
 
 def unpack(data: bytes) -> list[tuple[str, bool, bytes]]:
     modules = []
-    (bits,) = struct.unpack_from("<I", data)
-    position = 8 + (bits + 7) // 8 + 4
+    start = data.index(0, data.index(0) + 1) + 1
+    (bits,) = struct.unpack_from("<I", data, start)
+    position = start + 8 + (bits + 7) // 8 + 4
     while position < len(data):
         end = data.index(0, position)
         (size,) = struct.unpack_from("<i", data, end + 1)

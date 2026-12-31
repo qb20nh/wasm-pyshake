@@ -89,6 +89,8 @@ def run(
             chosen = {"cover": cover, "functions": functions, "inputs": True, "outputs": True}
             config = {name: path for name, path in paths.items() if chosen[name]}
             config |= {"folder": str(folder), "small": small, "full": full}
+            if (folder / "names.json").exists():
+                config["names"] = "names.json"
             settings_file = Path(temporary, "settings")
             settings_file.write_text(json.dumps(config))
             command = ["node", RUNTIME / "node.js", settings_file]

@@ -3,6 +3,7 @@
 //   folder     where the build is
 //   small      its wasm and app file
 //   full       the same for the full build, if calls may need it
+//   names      its file with the names of C functions, if it has one
 //   inputs     a file with the length (4 bytes) and the marshalled arguments of each call
 //   outputs    gets one line of JSON for each call
 //   cover      gets the first call (4 bytes) that ran each block, for an instrumented file
@@ -25,6 +26,7 @@ const starter = ([wasm, app]) => {
 };
 const start = starter(small);
 const startFull = full && starter(full);
+const names = settings.names && JSON.parse(readFileSync(join(folder, settings.names)));
 let instance;
 let fullInstance;
 let first; // for each block, the first call that ran it
@@ -53,6 +55,7 @@ const call = async (data) => {
     if (error instanceof MissingCode) {
       line.missing = error.what || "code";
       instance = undefined;
+      if (names) error.addFunction(names);
       if (startFull) {
         fullInstance ??= await startFull();
         try {

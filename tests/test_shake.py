@@ -416,3 +416,12 @@ def test_dotted_names_in_strings_stay(use):
             def inner(self): return Inner()
         def run(x): return {use}
     """, 1)
+
+
+def test_a_module_alone_can_be_a_root():
+    from shaking import host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    extra = {"app": "def run(x): return x", "helper": "VALUE = 1"}
+    result = shake([("app", "run"), ("helper", "")], sources | extra, packages, host_c_modules())
+    assert "helper" in result.modules

@@ -173,6 +173,17 @@ def read_symbol(reader: Reader) -> tuple[str, int, int, int] | None:
     return None
 
 
+def is_note(number: int, body: bytes) -> bool:
+    return number == CUSTOM and Reader(body).text().startswith(
+        ("reloc.", "linking", ".objcopy", "name", "producers", ".debug", "target_features")
+    )
+
+
+def without_notes(wasm: bytes) -> bytes:
+    """The same file without names, and what the linker wrote for ``Layout``."""
+    return join([part for part in sections(wasm) if not is_note(*part)])
+
+
 def strip_data(wasm: bytes, layout: Layout, numbers: Iterable[int]) -> bytes:
     """The same file without unreachable data, and without the linker's notes.
 
@@ -182,7 +193,7 @@ def strip_data(wasm: bytes, layout: Layout, numbers: Iterable[int]) -> bytes:
     live = layout.reachable(numbers)
     parts = []
     for number, body in sections(wasm):
-        if number == CUSTOM and Reader(body).text().startswith(("reloc.", "linking", ".objcopy")):
+        if is_note(number, body):
             continue
         if number == DATA:
             memory = read_memory(body)

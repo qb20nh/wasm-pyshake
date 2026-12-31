@@ -18,10 +18,18 @@ export class PythonError extends Error {
 export class MissingCode extends Error {
   /** @param what the Python function or name, if it was that */
   constructor(what, cause) {
-    super(what ? `This build left out the ${what.replaceAll("\t", " ")}` : `This build stopped: ${cause.message}`);
+    super(
+      what ? `This build left out the ${what.trim().replaceAll("\t", " ")}` : `This build stopped: ${cause.message}`,
+    );
     this.name = "MissingCode";
     this.what = what;
     this.cause = cause;
+  }
+
+  /** Say which C function stopped, if it is not known what was missing. */
+  addFunction(names) {
+    const [, number] = this.cause.stack.match(/wasm-function\[(\d+)\]/) ?? [];
+    if (!this.what && names[number]) this.message = `This build left out a part of the C function ${names[number]}`;
   }
 }
 
@@ -60,13 +68,14 @@ export async function startInstance(createModule, wasm, app, record = false) {
     try {
       return run();
     } catch (error) {
-      const start = module._missing_name();
-      const bytes = module.HEAPU8.slice(start, module.HEAPU8.indexOf(0, start));
+      const bytes = module.HEAPU8.slice(missing, module.HEAPU8.indexOf(0, missing));
       throw new MissingCode(new TextDecoder().decode(bytes), error);
     }
   };
   const failure = () => new PythonError(new TextDecoder().decode(read()));
 
+  // Ask now, so that this function counts as one that every build needs.
+  const missing = module._missing_name();
   if (record) module._record_functions();
   // Python reads its code from here for as long as it runs.
   if (guard(() => module._start_python(place(app))) === ERROR) {

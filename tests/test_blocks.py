@@ -15,3 +15,7 @@ def test_insure_keeps_functions_with_few_missing_blocks_whole():
 
 def test_insure_never_adds_functions_that_did_not_run():
     assert insure(OWNERS, bytes(7), bytes(7)) == bytes(7)
+
+
+def test_insure_keeps_some_functions_always():
+    assert insure(OWNERS, bytes(7), bytes(7), always={2}) == bytes([0, 0, 0, 0, 0, 1, 1])

@@ -5,13 +5,10 @@
 #include <marshal.h>
 #include <unistd.h>
 
-/* These come from program.c, which link.py writes. */
-extern const char pyshake_module[];
-extern const char pyshake_function[];
-
 enum kind { BYTES, TEXT, ERROR };
 
 static PyObject *function;
+static const char *module_name, *function_name; /* of the entry function */
 static PyObject *ran; /* code by address, while a build looks for functions that run */
 static const unsigned char *filter; /* of names that this build left out */
 static char missing[256];           /* what a build without it needed */
@@ -58,6 +55,15 @@ static uint32_t hash(const unsigned char *name, uint32_t value) {
     return value;
 }
 
+/* Note what is missing, and stop. The build keeps this function whole. */
+__attribute__((noinline, noreturn)) void pyshake_stop(const char *kind, const char *text) {
+    char *end = missing + sizeof(missing) - 1, *to = missing;
+    while (*kind && to < end) *to++ = *kind++;
+    while (*text && to < end) *to++ = *text++;
+    *to = 0;
+    __builtin_trap();
+}
+
 /* Stop if ``name`` was left out, so that JavaScript can use the full build. The
  * program could otherwise go on without it. bundle.py makes the filter. */
 void pyshake_missing(PyObject *name) {
@@ -76,21 +82,21 @@ void pyshake_missing(PyObject *name) {
         found = filter[8 + place % bits / 8] >> (place % bits % 8) & 1;
     }
     if (found) {
-        snprintf(missing, sizeof(missing), "name %s", text);
-        __builtin_trap();
+        pyshake_stop("name ", (const char *)text);
     }
     Py_DECREF(bytes);
     PyErr_SetRaisedException(error);
 }
 
-/* All that is left of a Python function that no measurement ran. */
-static PyObject *left_out(PyObject *self, PyObject *unused) {
-    PyCodeObject *code = PyFrame_GetCode(PyEval_GetFrame());
-    snprintf(missing, sizeof(missing), "function %s\t%s\t%d", PyUnicode_AsUTF8(code->co_filename),
-             PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
-    __builtin_trap();
+/* All that is left of a Python function that no measurement ran. Some builds
+ * pass the name of the function, as bytes. */
+__attribute__((noinline)) PyObject *
+pyshake_left_out(PyObject *self, PyObject *const *arguments, Py_ssize_t count) {
+    pyshake_stop("function ", count ? ((PyBytesObject *)arguments[0])->ob_sval : "");
 }
-static PyMethodDef left_out_method = {"__left_out__", left_out, METH_NOARGS, NULL};
+static PyMethodDef left_out_method = {
+    "__left_out__", _PyCFunction_CAST(pyshake_left_out), METH_FASTCALL, NULL,
+};
 
 EMSCRIPTEN_KEEPALIVE const char *missing_name(void) { return missing; }
 
@@ -139,6 +145,9 @@ static int check(PyStatus status) {
 /* Register the Python modules in ``bundle``, which must stay in memory.
  * bundle.py describes its layout. */
 static void add_modules(const unsigned char *bundle) {
+    module_name = (const char *)bundle;
+    function_name = module_name + strlen(module_name) + 1;
+    bundle = (const unsigned char *)function_name + strlen(function_name) + 1;
     uint32_t bits;
     memcpy(&bits, bundle, 4);
     filter = bundle;
@@ -190,9 +199,9 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
         ran = PyDict_New();
         PyEval_SetProfile(note_call, NULL);
     }
-    PyObject *module = PyImport_ImportModule(pyshake_module);
+    PyObject *module = PyImport_ImportModule(module_name);
     if (module) {
-        function = PyObject_GetAttrString(module, pyshake_function);
+        function = PyObject_GetAttrString(module, function_name);
         Py_DECREF(module);
     }
     return function ? BYTES : keep_error();
@@ -215,7 +224,7 @@ EMSCRIPTEN_KEEPALIVE enum kind call(const char *data, Py_ssize_t size) {
     }
     if (!PyBytes_CheckExact(value)) {
         PyErr_Format(PyExc_TypeError, "%s() must return bytes or str, not %T",
-                     pyshake_function, value);
+                     function_name, value);
         Py_DECREF(value);
         return keep_error();
     }

@@ -1,0 +1,165 @@
+"""Builds a program with paths that only some inputs take."""
+
+import json
+import re
+
+import pytest
+
+from wasm_pyshake.entry import Entry
+from wasm_pyshake.small import FULL, SMALL, SmallBuild
+from wasm_pyshake.verify import expected, run
+from wasm_pyshake.whole import build_whole
+
+pytestmark = pytest.mark.slow
+
+SOURCE = '''
+import gc
+import importlib
+import math
+
+count = 0
+cache = {}
+
+
+class Node:
+    pass
+
+
+def handler_a(x):
+    return "a" * x
+
+
+def handler_b(x):
+    return "b" * x
+
+
+def run(way, x):
+    global count
+    count += 1
+    match way:
+        case "plain":
+            return str(x + 1)
+        case "branch":
+            return "big" if x > 1000 else "small"
+        case "c":
+            return repr(math.lgamma(x + 0.5))
+        case "getattr":
+            return getattr(importlib.import_module(__name__), "hand" + "ler_b")(x)
+        case "swallowed":
+            try:
+                found = getattr(importlib.import_module(__name__), "hand" + "ler_b")
+            except AttributeError:
+                return "lost"
+            return found(x)
+        case "hasattr":
+            return str(hasattr(importlib.import_module(__name__), "hand" + "ler_b"))
+        case "import":
+            return str(importlib.import_module("other" + "_mod").VALUE)
+        case "count":
+            return str(count)
+        case "loops":
+            for _ in range(x):
+                node = Node()
+                node.self, node.data = node, bytearray(1 << 20)
+            return "done"
+        case "collect":
+            node = Node()
+            node.self = node
+            del node
+            return str(gc.collect() > 0)
+        case "upper":
+            return "straße".upper() + "x" * x
+'''
+
+
+@pytest.fixture(scope="module")
+def built(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("small")
+    (folder / "paths_app.py").write_text(SOURCE)
+    (folder / "other_mod.py").write_text("VALUE = 5\n")
+    out = folder / "out"
+    whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [folder], [], out)
+    small = SmallBuild(toolchain, whole)
+    small.add([call("plain", 1), call("plain", 2), call("branch", 5), call("count", 0), call("loops", 2)])
+    small.measure()
+    small.write(insurance=0)
+    return out
+
+
+def call(way, x):
+    return {"way": way, "x": x}
+
+
+def outcome(built, *calls, full=FULL):
+    return run(built, SMALL, list(calls), full=full, jobs=1).outcomes
+
+
+def test_measured_inputs_need_only_the_small_build(built):
+    calls = [call("plain", 1), call("branch", 5)]
+    found = outcome(built, *calls)
+    assert [(item.result, item.missing) for item in found] == [("2", None), ("small", None)]
+
+
+@pytest.mark.parametrize("way, x, result", [
+    ("branch", 5000, "big"), ("c", 2, "0.2846828704729196"), ("getattr", 2, "bb"), ("swallowed", 2, "bb"),
+    ("hasattr", 0, "True"), ("import", 0, "5"), ("collect", 0, "True"), ("upper", 1, "STRASSEx"),
+    ("plain", 10**30, str(10**30 + 1)),
+])  # fmt: skip
+def test_missing_code_reruns_with_the_full_build(built, way, x, result):
+    (found,) = outcome(built, call(way, x))
+    assert found.result == result
+    assert found.missing
+
+
+def test_without_a_full_build_the_error_names_what_is_missing(built):
+    # Learned from "small", not from the whole build: so nothing is known yet.
+    one, two = outcome(built, call("branch", 5000), call("plain", 1), full=None)
+    assert "MissingCode" in one.error
+    assert two.result == "2"
+
+
+def test_strip_mode_names_what_is_missing(toolchain, built, tmp_path_factory):
+    out = tmp_path_factory.mktemp("strip")
+    whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [built.parent], [], out)
+    small = SmallBuild(toolchain, whole)
+    # "hasattr" runs the check for names that were left out, but finds the name.
+    small.add([call("plain", 1), call("hasattr", 0), call("getattr", 1)])
+    small.measure()
+    small.write(insurance=0, mode="strip")
+    names = json.loads((out / "names.json").read_text())
+    assert "_PyEval_EvalFrameDefault" in names.values()
+    assert not (out / "full.wasm").exists()
+    one, two = outcome(out, call("upper", 1), call("c", 2), full=None)
+    assert re.search(r"left out a part of the C function \w+", one.error)
+    assert "left out" in two.error
+
+
+def test_calls_do_not_see_each_other(built):
+    assert [item.result for item in outcome(built, *[call("count", 0)] * 3)] == ["1", "1", "1"]
+
+
+def test_loops_of_references_do_not_pile_up(built):
+    # Each call leaves 50 MB behind, and there are 2 GB at most.
+    calls = [call("loops", 50)] * 60
+    assert {(item.result, item.error) for item in outcome(built, *calls)} == {("done", None)}
+
+
+def test_the_small_build_has_no_collector_and_is_much_smaller(built):
+    small, full = ((built / name).stat().st_size for name in ("runtime.wasm", "full.wasm"))
+    assert small < full / 4
+    assert b"reloc.CODE" not in (built / "full.wasm").read_bytes()
+
+
+def test_learning_an_input_makes_the_small_build_enough(toolchain, built, tmp_path_factory):
+    folder = built.parent
+    whole = build_whole(
+        toolchain, Entry("paths_app", "run", None, {}), [folder], [], tmp_path_factory.mktemp("again")
+    )
+    small = SmallBuild(toolchain, whole)
+    ways = ["getattr", "swallowed", "hasattr", "import", "c", "collect"]
+    small.add([call("plain", 1), *(call(way, 2) for way in ways)])
+    small.measure()
+    small.write(insurance=0)
+    found = outcome(whole.folder, *(call(way, 2) for way in ways))
+    assert [item.missing for item in found] == [None] * len(ways)
+    assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True"]

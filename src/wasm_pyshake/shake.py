@@ -80,8 +80,10 @@ def shake(
     c_modules: dict[str, set[str] | None],
     c_names: Set[str] = frozenset(),
     ran: Set[Function] | None = None,
+    named: bool = False,
 ) -> Shaken:
-    """Keep what ``roots``, pairs of a module and a name, need.
+    """Keep what ``roots`` need: pairs of a module and a name, or an empty name for
+    the module alone.
 
     Args:
         sources: Python source by module name
@@ -90,10 +92,11 @@ def shake(
             or None if they are not known
         c_names: names and modules that C code looks up by itself
         ran: if given, all other functions lose their bodies
+        named: whether what is left of them has their name
     """
     options = Options()
     while True:
-        shaker = Shaker(sources, packages, c_modules, options, ran)
+        shaker = Shaker(sources, packages, c_modules, options, ran, named)
         for name in c_names:
             shaker.use_attribute(name)
             shaker.pass_module(name)
@@ -114,13 +117,14 @@ def shake(
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
-    def __init__(self, sources, packages, c_modules, options: Options, ran):
+    def __init__(self, sources, packages, c_modules, options: Options, ran, named):
         super().__init__()
         self.sources = sources
         self.packages = packages
         self.c_modules = c_modules
         self.options = options
         self.ran = ran
+        self.named = named
 
     def __contains__(self, name: object) -> bool:
         return name in self.sources
@@ -132,7 +136,7 @@ class Modules(dict[str, Module]):
         tree = simplify(self.sources[name], self.options)
         resolve_c_modules(tree, self.c_modules, self.sources)
         if self.ran is not None and name != IMPORTLIB:
-            empty_unused(tree, name, self.ran)
+            empty_unused(tree, name, self.ran, self.named)
         module = self[name] = Module(name, name in self.packages, split_imports(tree))
         index(module, module.tree.body)
         if not is_standard(name):
@@ -140,7 +144,7 @@ class Modules(dict[str, Module]):
         return module
 
 
-def empty_unused(tree: ast.Module, module: str, ran: Set[Function]) -> None:
+def empty_unused(tree: ast.Module, module: str, ran: Set[Function], named: bool) -> None:
     """Take out the body of every function that did not run."""
     for node in ast.walk(tree):
         if not isinstance(node, FUNCTIONS):
@@ -151,7 +155,8 @@ def empty_unused(tree: ast.Module, module: str, ran: Set[Function]) -> None:
             isinstance(item, (ast.Yield, ast.YieldFrom)) for item in own_nodes(node.body)
         )
         if (module, node.name, line) not in ran and not starts_later:
-            node.body = place(parse_statements(f"{LEFT_OUT}()"), node)
+            name = repr(f"{module}\t{node.name}\t{line}".encode()) if named else ""
+            node.body = place(parse_statements(f"{LEFT_OUT}({name})"), node)
 
 
 def imports_for_effect(module: Module, source: str) -> list[ast.stmt]:
@@ -324,8 +329,8 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 
 
 class Shaker:
-    def __init__(self, sources, packages, c_modules, options: Options, ran):
-        self.modules = Modules(sources, packages, c_modules, options, ran)
+    def __init__(self, sources, packages, c_modules, options: Options, ran, named):
+        self.modules = Modules(sources, packages, c_modules, options, ran, named)
         self.live: set[int] = set()  # ids of the kept statements
         self.live_modules: set[str] = set()
         self.reasons: dict[str, str] = {}
@@ -345,7 +350,8 @@ class Shaker:
     def run(self, roots: list[tuple[str, str]]) -> None:
         for module, name in roots:
             self.use_module(module)
-            self.use_name(self.modules[module], name)
+            if name:
+                self.use_name(self.modules[module], name)
         while self.queue:
             node, module, local = self.queue.pop()
             line = getattr(node, "lineno", "")

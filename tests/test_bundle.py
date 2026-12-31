@@ -34,7 +34,7 @@ def test_empty_bloom_has_nothing():
 
 def test_pack_round_trip():
     trees = {"a": ast.parse("x = 1\nassert x"), "p": ast.parse(""), "p.b": ast.parse("y = 'é'")}
-    modules = unpack(pack(trees, {"p"}))
+    modules = unpack(pack(("a", "run"), trees, {"p"}))
     assert [(name, package) for name, package, _ in modules] == [("a", 0), ("p", 1), ("p.b", 0)]
     scope = {}
     exec(marshal.loads(modules[2][2]), scope)
@@ -42,13 +42,13 @@ def test_pack_round_trip():
 
 
 def test_pack_keeps_asserts():
-    ((_, _, data),) = unpack(pack({"a": ast.parse("assert x > 1")}, set()))
+    ((_, _, data),) = unpack(pack(("a", "run"), {"a": ast.parse("assert x > 1")}, set()))
     with pytest.raises(AssertionError):
         exec(marshal.loads(data), {"x": 1})
 
 
 def test_pack_drops_line_tables_but_keeps_first_lines():
-    ((_, _, data),) = unpack(pack({"a": ast.parse("\n\ndef f():\n    return 1")}, set()))
+    ((_, _, data),) = unpack(pack(("a", "run"), {"a": ast.parse("\n\ndef f():\n    return 1")}, set()))
     code = marshal.loads(data)
     (function,) = [item for item in code.co_consts if hasattr(item, "co_code")]
     assert (code.co_linetable, function.co_linetable, function.co_firstlineno) == (b"", b"", 3)

@@ -12,8 +12,10 @@ export { MissingCode, PythonError };
  * @param {() => Promise<Build>} [options.full] loads full.wasm and full.bin. This
  *   happens only when a call needs code that the small build left out. The call
  *   then runs again from its start. Without it, such a call fails.
+ * @param {() => Promise<Object<string, string>>} [options.names] loads names.json,
+ *   for the message of such a failure
  */
-export function createPython({ createModule, small, full }) {
+export function createPython({ createModule, small, full, names }) {
   const load = async (build, name) => {
     try {
       return await build();
@@ -52,7 +54,11 @@ export function createPython({ createModule, small, full }) {
       try {
         return { ...(await current.call(data)), full: false };
       } catch (error) {
-        if (!(error instanceof MissingCode) || !builds.full) throw error;
+        if (!(error instanceof MissingCode)) throw error;
+        if (!builds.full) {
+          if (names) error.addFunction(await names().catch(() => ({})));
+          throw error;
+        }
       }
     }
     const result = await builds.full.call(data);
@@ -98,5 +104,6 @@ export async function loadPython(base, { full = true } = {}) {
     createModule,
     small: load("runtime.wasm", "app.bin"),
     full: full ? load("full.wasm", "full.bin") : undefined,
+    names: async () => (await get("names.json")).json(),
   });
 }

@@ -37,7 +37,7 @@ class Whole:
     """A finished build, and what it takes to make its Python code smaller."""
 
     folder: Path
-    roots: list[tuple[str, str]]
+    entry: tuple[str, str]
     sources: dict[str, str]
     packages: set[str]
     c_modules: dict[str, set[str] | None]
@@ -53,7 +53,7 @@ def build_whole(
     out.mkdir(parents=True, exist_ok=True)
     folders = [cpython.source(toolchain) / "Lib", *(recipe.python(toolchain) for recipe in recipes)]
     sources, packages = read_sources([*folders, *paths])
-    roots = [(entry.module, entry.name)]
+    start = (entry.module, entry.name)
     interpreter = cpython.build(toolchain)
     names = host_c_modules()
     c_modules: dict[str, set[str] | None] = {
@@ -65,18 +65,23 @@ def build_whole(
         *(names_in_folder(interpreter / "source" / part) for part in ("Python", "Objects", "Modules")),
         *(names_in_folder(recipe.python(toolchain)) for recipe in recipes),
     )
-    shaken = shake(roots, sources, packages, c_modules, c_names)
-    (out / "app.bin").write_bytes(pack(shaken.modules, shaken.packages, shaken.removed))
-    (out / "full.bin").write_bytes(pack_all(sources, packages))
-    absent = link(toolchain, interpreter, recipes, roots[0], shaken.c_modules, out)
-    return Whole(out, roots, sources, packages, c_modules, c_names, shaken, absent)
+    shaken = shake([start], sources, packages, c_modules, c_names)
+    (out / "app.bin").write_bytes(pack(start, shaken.modules, shaken.packages, shaken.removed))
+    (out / "full.bin").write_bytes(pack_all(start, sources, packages))
+    linked = link(toolchain, interpreter, recipes)
+    for path in linked.iterdir():
+        if path.suffix in (".wasm", ".mjs", ".map"):
+            (out / path.name).unlink(missing_ok=True)
+            (out / path.name).symlink_to(path)
+    absent = shaken.c_modules - c_modules.keys()
+    return Whole(out, start, sources, packages, c_modules, c_names, shaken, absent)
 
 
-def pack_all(sources: dict[str, str], packages: set[str]) -> bytes:
+def pack_all(entry: tuple[str, str], sources: dict[str, str], packages: set[str]) -> bytes:
     trees = {}
     for name, text in (sources | STAND_INS).items():
         try:
             trees[name] = ast.parse(text)
         except SyntaxError:
             print(f"Leaving out {name}, which is not valid Python", file=sys.stderr)
-    return pack(trees, packages | {"hypothesis"})
+    return pack(entry, trees, packages | {"hypothesis"})
