@@ -94,6 +94,7 @@ def shake(
     lines: Set[Line] = frozenset(),
     named: bool = False,
     docs: Set[Function] = frozenset(),
+    looked_at: Set[Function] = frozenset(),
 ) -> Shaken:
     """Keep what ``roots`` need: pairs of a module and a name, or an empty name for
     the module alone.
@@ -110,10 +111,11 @@ def shake(
         lines: the lines that ran. Branches without any lose their bodies too
         named: whether what is left of them has their name
         docs: functions whose docstring the program reads
+        looked_at: functions whose attributes it uses, so that nothing can stand for them
     """
     options = Options()
     while True:
-        shaker = Shaker(sources, packages, c_modules, options, ran, lines, named, docs)
+        shaker = Shaker(sources, packages, c_modules, options, ran, lines, named, docs, looked_at)
         shaker.names = names
         for name in names:
             shaker.use_attribute(name)
@@ -138,7 +140,7 @@ def shake(
 class Modules(dict[str, Module]):
     """Modules by name, parsed when first used."""
 
-    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs):
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs, looked_at):
         super().__init__()
         self.sources = sources
         self.packages = packages
@@ -148,6 +150,7 @@ class Modules(dict[str, Module]):
         self.lines = lines
         self.named = named
         self.docs = docs
+        self.looked_at = looked_at
 
     def __contains__(self, name: object) -> bool:
         return name in self.sources
@@ -162,7 +165,7 @@ class Modules(dict[str, Module]):
             settle_docstrings(tree, name, self.docs)
         if self.ran is not None and name != IMPORTLIB:
             ast.fix_missing_locations(tree)
-            empty_unused(tree, name, self.ran, self.lines, self.named)
+            empty_unused(tree, name, self.ran, self.lines, self.named, self.looked_at)
         module = self[name] = Module(name, name in self.packages, split_imports(tree))
         index(module, module.tree.body)
         if not is_standard(name):
@@ -184,7 +187,7 @@ def settle_docstrings(tree: ast.Module, module: str, docs: Set[Function]) -> Non
 
 
 def empty_unused(
-    tree: ast.Module, module: str, ran: Set[Function], lines: Set[Line], named: bool
+    tree: ast.Module, module: str, ran: Set[Function], lines: Set[Line], named: bool, looked_at: Set[Function]
 ) -> None:
     """Take out the body of every function and branch that did not run."""
     functions = [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
@@ -198,7 +201,8 @@ def empty_unused(
         stays = starts_later or getattr(node, "stays", False)
         if (module, node.name, line) not in ran and not stays:
             node.body = [*docstring(node), left_out(node, module, node.name, line, named)]
-            if not node.decorator_list and node.name not in touched:
+            seen = node.name in touched or (module, node.name, line) in looked_at
+            if not node.decorator_list and not seen:
                 node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
             empty_branches(node, module, lines, named)
@@ -480,8 +484,8 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
 
 
 class Shaker:
-    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs):
-        self.modules = Modules(sources, packages, c_modules, options, ran, lines, named, docs)
+    def __init__(self, sources, packages, c_modules, options: Options, ran, lines, named, docs, looked_at):
+        self.modules = Modules(sources, packages, c_modules, options, ran, lines, named, docs, looked_at)
         self.c_members = c_members(frozenset(c_modules))
         # Whether the program looks through the members of its classes.
         self.looks_through = False

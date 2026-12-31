@@ -76,6 +76,7 @@ class Measured:
     functions: set[tuple[str, str, int]]
     lines: set[tuple[str, int]]
     docs: set[tuple[str, str, int]]  # functions whose docstring was read
+    touched: set[tuple[str, str, int]]  # functions whose attributes were used
     used: bytes  # a note for each byte of data, see node.js
     names: set[str]  # that the program asked for, but that were left out
     files: set[str]  # that it opened
@@ -143,6 +144,7 @@ def run(
     lines: set[tuple[str, int]] = set()
     names: set[str] = set()
     docs: set[tuple[str, str, int]] = set()
+    touched: set[tuple[str, str, int]] = set()
     notes = b""
     files: set[str] = set()
     for number, (own, marks, text, bytes_used, opened) in enumerate(parts):
@@ -161,7 +163,10 @@ def run(
             if line.startswith("?"):
                 names.add(line[1:])
                 continue
-            module, name, number_of_line = line.removeprefix("!").split("\t")
+            module, name, number_of_line = line.lstrip("!@").split("\t")
+            if line.startswith("@"):
+                touched.add((module, name, int(number_of_line)))
+                continue
             if line.startswith("!"):
                 docs.add((module, name, int(number_of_line)))
                 continue
@@ -169,7 +174,7 @@ def run(
                 ran.add((module, name, int(number_of_line)))
             else:
                 lines.add((module, int(number_of_line)))
-    return Measured(outcomes, first, ran, lines, docs, notes, names, files)
+    return Measured(outcomes, first, ran, lines, docs, touched, notes, names, files)
 
 
 def read_outcome(line: dict) -> Outcome:

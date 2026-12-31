@@ -178,6 +178,26 @@ static int is_left_out(PyObject *text) {
     return text && PyUnicode_CheckExact(text) && PyUnicode_GET_LENGTH(text) == 1 && PyUnicode_READ_CHAR(text, 0) == 0;
 }
 
+static void note_function(const char *kind, PyCodeObject *code) {
+    PyObject *key = PyBytes_FromFormat("%s%s\t%s\t%d", kind, PyUnicode_AsUTF8(code->co_filename),
+                                       PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
+    PyDict_SetItem(ran, key, Py_None);
+    Py_DECREF(key);
+}
+
+/* A program can look at a function without a call, which no stand-in allows. While a
+ * build looks for what is used, note all those functions. */
+static PyObject *note_get(PyObject *self, PyObject *name) {
+    if (!PyUnicode_EqualToUTF8(name, "__class__") && !PyUnicode_EqualToUTF8(name, "__isabstractmethod__")) {
+        note_function("@", (PyCodeObject *)PyFunction_GET_CODE(self));
+    }
+    return PyObject_GenericGetAttr(self, name);
+}
+static int note_set(PyObject *self, PyObject *name, PyObject *value) {
+    note_function("@", (PyCodeObject *)PyFunction_GET_CODE(self));
+    return PyObject_GenericSetAttr(self, name, value);
+}
+
 static PyObject *plain_docstring; /* the attribute that functions have for it */
 
 static PyObject *get_docstring(PyObject *self, void *unused) {
@@ -213,7 +233,7 @@ static PyObject *get_docstring(PyObject *self, void *unused) {
     if (!ran) {
         pyshake_stop("docstring ", PyBytes_AS_STRING(what));
     }
-    PyDict_SetItem(ran, what, Py_None);
+    note_function("!", code);
     Py_DECREF(what);
     if (!lost) {
         return value;
@@ -263,7 +283,8 @@ EMSCRIPTEN_KEEPALIVE void record_functions(void) { ran = Py_True; }
 
 /* A line with module, name and first line of every function that ran, one with an
  * empty name for every line that ran, one with an exclamation mark and the same for
- * every docstring that was read but is not there, and one with a question mark and a name for
+ * every docstring that was read, one with an at sign and the same for every function
+ * whose attributes were used, and one with a question mark and a name for
  * every name that was missing. */
 EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
     PyEval_SetTrace(NULL, NULL);
@@ -271,7 +292,7 @@ EMSCRIPTEN_KEEPALIVE enum kind functions_ran(void) {
     Py_ssize_t position = 0;
     while (PyDict_Next(ran, &position, &key, &value)) {
         if (PyBytes_Check(key)) {
-            PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat("!%s\n", PyBytes_AS_STRING(key)));
+            PyBytes_ConcatAndDel(&lines, PyBytes_FromFormat("%s\n", PyBytes_AS_STRING(key)));
             continue;
         }
         if (value == Py_None) {
@@ -365,6 +386,11 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
     Py_DECREF(method);
     PyType_Ready(&stand_in_type);
     watch_docstrings();
+    if (ran) {
+        PyFunction_Type.tp_getattro = note_get;
+        PyFunction_Type.tp_setattro = note_set;
+        PyType_Modified(&PyFunction_Type);
+    }
     method = PyCFunction_New(&stand_ins_method, NULL);
     PyDict_SetItemString(builtins, stand_ins_method.ml_name, method);
     Py_DECREF(method);

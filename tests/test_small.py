@@ -118,6 +118,8 @@ def run(way, x):
             node.self = node
             del node
             return str(gc.collect() > 0)
+        case "look":
+            return handler_a.__code__.co_name + str(callable(handler_b)) + handler_b.__qualname__
         case "docstring":
             return str(described.__doc__)
         case "copied docstring":
@@ -169,7 +171,7 @@ def test_measured_inputs_need_only_the_small_build(built):
     ("hasattr", 0, "True"), ("import", 0, "5"), ("collect", 0, "True"), ("upper", 1, "STRASSEx"),
     ("plain", 10**30, str(10**30 + 1)), ("module", 0, "found"),
     ("methods", 1, "shape"), ("function name", 0, "handler_a"), ("same", 0, "False"),
-    ("set attribute", 0, "kept"), ("docstring", 0, "What it does"), ("copied docstring", 0, "What it does"),
+    ("set attribute", 0, "kept"), ("docstring", 0, "What it does"), ("look", 0, "handler_aTruehandler_b"), ("copied docstring", 0, "What it does"),
     ("docstring in an object", 0, "What it does"),
     ("is function", 0, "True"), ("enum", 1, "RED,BLUE"), ("enum", 0, "red"),
 ])  # fmt: skip
@@ -268,3 +270,15 @@ def test_an_exact_build_gives_right_results_for_measured_inputs(exact):
 def test_an_exact_build_reruns_with_the_full_one_for_other_inputs(exact, way, x, result):
     (found,) = exact.run([call(way, x)], full=True)
     assert found.result == result
+
+
+def test_functions_that_are_only_looked_at_are_found_at_once(toolchain, built, tmp_path_factory):
+    whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [built.parent], [], tmp_path_factory.mktemp("look"))
+    small = SmallBuild(toolchain, whole)
+    small.add([call("look", 1)])
+    learned = []
+    learn = small._learn
+    small._learn = lambda outcomes: (learned.extend(o.missing for o in outcomes if o.missing), learn(outcomes))
+    (found,) = small.measure()
+    assert found.result == "handler_aTruehandler_b"
+    assert not [what for what in learned if "handler" in what]

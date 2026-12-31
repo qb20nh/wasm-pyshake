@@ -54,6 +54,7 @@ class SmallBuild:
         self.functions: set[Function] = set()
         self.lines: set[Line] = set()
         self.docs: set[Function] = set()
+        self.touched: set[Function] = set()
         self.files: set[str] = set()
         # Names that the program puts together, and names that nothing has.
         self.names: set[str] = set()
@@ -102,7 +103,7 @@ class SmallBuild:
         whole = self.whole
         modules = sorted(self.names & whole.sources.keys())
         roots = [whole.entry, *((name, "") for name in modules)]
-        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, self.lines, named, self.docs)
+        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, self.lines, named, self.docs, self.touched)
         first = functions is None
         shaken = self.shaken
         data = pack(whole.entry, shaken.modules, shaken.packages, shaken.removed, self.absent, lines=first)
@@ -181,6 +182,7 @@ class SmallBuild:
             before = len(self.names) + len(self.docs)
             self._learn_names(found.names)
             self.docs |= found.docs
+            self.touched |= found.touched
             if len(self.names) + len(self.docs) == before:
                 if self.whole.entry not in {(module, name) for module, name, _ in self.functions}:
                     raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
