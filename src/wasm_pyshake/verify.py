@@ -115,6 +115,8 @@ def run(
             config |= {"folder": str(folder), "small": small, "full": full}
             if (folder / "names.json").exists():
                 config["names"] = "names.json"
+            if (folder / "browser").exists():
+                config["python"] = sys.executable
             settings_file = Path(temporary, "settings")
             settings_file.write_text(json.dumps(config))
             command = ["node", RUNTIME / "node.js", settings_file]

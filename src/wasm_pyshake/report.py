@@ -11,7 +11,7 @@ from wasm_pyshake.audit import Audit
 from wasm_pyshake.build import Result
 
 # What a browser loads first, and what it loads when code is missing.
-FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "exact.js", "marshal.js"]
+FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "exact.js", "marshal.js", "services.js", "webp.js"]
 # The share of inputs that needs the full build from which the small one is of little use.
 MANY = 0.1
 FALLBACK = ["full.wasm", "full.bin"]

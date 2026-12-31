@@ -11,7 +11,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from wasm_pyshake.recipes import Recipe
+from wasm_pyshake.recipes import Recipe, replace_once
 from wasm_pyshake.toolchain import GITHUB, Toolchain
 
 VERSION = "12.2.0"
@@ -53,6 +53,80 @@ MISSING_ARGUMENT = {
 }  # fmt: skip
 
 
+# With ``--browser webp`` the browser encodes these files. ``webp_start`` tells whether.
+BROWSER_WEBP = {
+    "/* Frame import ": '''/* The browser as an encoder. See webp.js of wasm-pyshake. */
+int webp_start(int width, int height);
+void webp_frame(const void *pixels, int time, float quality);
+int webp_finish(int end, int loop, uint32_t background, int still);
+void webp_take(void *target);
+
+static void
+send_frame(Imaging im, int time, float quality) {
+    UINT8 *pixels = malloc((size_t)im->xsize * im->ysize * 4), *target = pixels;
+    for (int y = 0; y < im->ysize; y++, target += im->xsize * 4) {
+        memcpy(target, im->image32[y], im->xsize * 4);
+        if (im->mode != IMAGING_MODE_RGBA) {
+            for (int x = 0; x < im->xsize; x++) {
+                target[x * 4 + 3] = 255;
+            }
+        }
+    }
+    webp_frame(pixels, time, quality);
+    free(pixels);
+}
+
+static PyObject *
+receive_file(int end, int loop, uint32_t background, int still) {
+    PyObject *file = PyBytes_FromStringAndSize(NULL, webp_finish(end, loop, background, still));
+    if (file) {
+        webp_take(PyBytes_AS_STRING(file));
+    }
+    return file;
+}
+
+/* Frame import ''',
+    "    WebPPicture frame;\n} WebPAnimEncoderObject;": "    WebPPicture frame;\n    int browser, end, loop;\n    uint32_t background;\n} WebPAnimEncoderObject;",
+    "        if (WebPPictureInit(&(encp->frame))) {\n": '''        if (WebPPictureInit(&(encp->frame))) {
+            encp->browser = webp_start(width, height);
+            encp->loop = loop_count;
+            encp->background = bgcolor;
+            if (encp->browser) {
+                encp->enc = NULL;
+                return (PyObject *)encp;
+            }
+''',
+    "    if (i0 == Py_None) {\n": "    if (i0 == Py_None && encp->browser) {\n        encp->end = timestamp;\n        Py_RETURN_NONE;\n    }\n    if (i0 == Py_None) {\n",
+    "    // Setup config for this frame\n": "    if (encp->browser) {\n        send_frame(im, timestamp, lossless ? 100 : quality_factor);\n        Py_RETURN_NONE;\n    }\n\n    // Setup config for this frame\n",
+    "    // Init the output buffer\n": '''    if (encp->browser) {
+        if (icc_size || exif_size || xmp_size) {
+            __builtin_trap(); /* The full build can add these. */
+        }
+        return receive_file(encp->end, encp->loop, encp->background, 0);
+    }
+
+    // Init the output buffer
+''',
+}
+BROWSER_WEBP_STILL = '''    if (!icc_size && !exif_size && !xmp_size && webp_start(im->xsize, im->ysize)) {
+        send_frame(im, 0, lossless ? 100 : quality_factor);
+        return receive_file(0, 0, 0, 1);
+    }
+
+    // Setup config for this frame
+'''
+
+
+def use_browser(text: str) -> str:
+    before, name, after = text.partition("\nWebPEncode_wrapper(")
+    for old, new in BROWSER_WEBP.items():
+        before = replace_once(before, old, new)
+    return before + name + replace_once(after, "    // Setup config for this frame\n", BROWSER_WEBP_STILL)
+
+
+SERVICES = Path(__file__).parent.parent / "runtime" / "services.lib.js"
+
+
 def add_missing_arguments(text: str, functions: list[str]) -> str:
     for function in functions:
         text, count = re.subn(
@@ -72,6 +146,8 @@ def fixed_source(toolchain: Toolchain) -> Path:
         file: add_missing_arguments((original / file).read_text(), functions)
         for file, functions in MISSING_ARGUMENT.items()
     }
+
+    changed["_webp.c"] = use_browser(changed["_webp.c"])
 
     def copy(folder: Path) -> None:
         shutil.copytree(original, folder, dirs_exist_ok=True)
@@ -123,4 +199,5 @@ RECIPE = Recipe(
     },
     python=python_source,
     compile=compile_pillow,
+    link=(f"--js-library={SERVICES}",),
 )

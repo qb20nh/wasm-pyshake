@@ -1,6 +1,7 @@
 // Calls the entry function of a program that wasm-pyshake built.
 import { encode } from "./marshal.js";
-import { MissingCode, PythonError, startInstance } from "./instance.js";
+import { MissingCode, PythonError, startInstance, Waiting } from "./instance.js";
+import { createSession } from "./services.js";
 
 export { MissingCode, PythonError };
 
@@ -30,9 +31,22 @@ export function createPython({ createModule, small, full, names }) {
       async call(data) {
         // After a failure, the next call tries again.
         files ??= await load(build, name);
-        instance ??= await startInstance(createModule, files.wasm, files.app);
+        // The full build does all by itself.
+        const session = name === "small" ? await createSession?.() : undefined;
+        const run = async () => {
+          instance ??= await startInstance(createModule, files.wasm, files.app);
+          return instance.call(data, session);
+        };
         try {
-          return instance.call(data);
+          for (;;) {
+            try {
+              return await run();
+            } catch (error) {
+              if (!(error instanceof Waiting)) throw error;
+              instance = undefined;
+              await error.promise;
+            }
+          }
         } catch (error) {
           // Python can go on after an exception, but not after a sudden stop.
           if (!(error instanceof PythonError)) instance = undefined;

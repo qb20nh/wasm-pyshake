@@ -15,6 +15,20 @@ export class PythonError extends Error {
   }
 }
 
+/** A call stopped until ``promise`` is done. Then it has to run again. */
+export class Waiting extends Error {
+  constructor(promise) {
+    super("This call waits for the browser");
+    this.promise = promise;
+  }
+}
+
+/** What the C code gets if the browser does nothing for it. See webp.js. */
+const NO_SERVICES = {
+  begin() {},
+  imports: { webp_start: () => 0, webp_frame() {}, webp_finish: () => 0, webp_take() {} },
+};
+
 /** The program needed code that this build left out. */
 export class MissingCode extends Error {
   /** @param what the Python function or name, if it was that */
@@ -43,9 +57,15 @@ export class MissingCode extends Error {
 export async function startInstance(createModule, wasm, app, record = false) {
   const lines = [];
   let exports;
+  let session = NO_SERVICES;
+  const services = {};
+  for (const name of Object.keys(NO_SERVICES.imports)) {
+    services[name] = (...values) => session.imports[name](...values);
+  }
   const module = await new Promise((resolve, reject) => {
     createModule({
       printErr: (line) => lines.push(line),
+      services,
       instantiateWasm(imports, done) {
         WebAssembly.instantiate(wasm, imports).then((instance) => {
           exports = instance.exports;
@@ -71,6 +91,7 @@ export async function startInstance(createModule, wasm, app, record = false) {
     try {
       return run();
     } catch (error) {
+      if (error instanceof Waiting) throw error;
       const bytes = module.HEAPU8.slice(missing, module.HEAPU8.indexOf(0, missing));
       throw new MissingCode(new TextDecoder().decode(bytes), error);
     }
@@ -100,9 +121,14 @@ export async function startInstance(createModule, wasm, app, record = false) {
   return {
     exports,
     reset,
-    /** @returns {{text: boolean, bytes: Uint8Array}} */
-    call(data) {
+    /**
+     * @param services what the browser does for this call and its repetitions
+     * @returns {{text: boolean, bytes: Uint8Array}}
+     */
+    call(data, services = NO_SERVICES) {
       reset();
+      session = services;
+      session.begin(() => module.HEAPU8.buffer);
       used = true;
       const kind = guard(() => module._call(place(data), data.length));
       if (kind === ERROR) throw failure();

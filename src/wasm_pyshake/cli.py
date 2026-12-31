@@ -39,6 +39,7 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--exhaustive-limit", type=int, default=10_000, help="use every possible input if there are at most this many")
     build.add_argument("--insurance", type=int, default=10, help="keep functions whole that have at most this many unused blocks")
     build.add_argument("--exact", action="store_true", help="leave out all code that did not run, and all data that was not read. Smaller, but about half as fast, and more calls need the full build")
+    build.add_argument("--browser", choices=["webp"], action="append", default=[], help="let the browser do this, instead of code in the build. webp: encoding images with Pillow. Faster, but animations get larger, and pixels can differ a little")
     build.add_argument("--corpus", type=Path, help="a folder with inputs to always use (default: corpus next to the program)")
     build.add_argument("--compare", metavar="MODULE:FUNCTION", help="takes two results, and tells if they are equal enough")
     default = os.environ.get("WASM_PYSHAKE_WORK", Path.home() / ".cache" / "wasm-pyshake")
@@ -61,6 +62,8 @@ def run_build(options: argparse.Namespace) -> None:
     build = toolchain.work / "builds" / options.entry.replace(":", "-")
     shutil.rmtree(build, ignore_errors=True)
     whole = build_whole(toolchain, entry, [*folders, *paths], recipes, build)
+    if options.browser:
+        (build / "browser").touch()  # So that checks use it as well.
     small = SmallBuild(toolchain, whole, options.exact)
     settings = Settings(
         corpus=Corpus(options.corpus or Path(entry.function.__code__.co_filename).parent / "corpus"),
@@ -79,9 +82,14 @@ def run_build(options: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name in [*FIRST, *FALLBACK, "names.json"]:
         (out / name).unlink(missing_ok=True)
+        if name == "webp.js":
+            continue
         source = next((f / name for f in (build, RUNTIME) if (f / name).exists()), None)
         if source and not (options.mode == "strip" and name in FALLBACK):
             shutil.copyfile(source, out / name)
+    if options.browser:
+        (out / "services.js").write_text('export { createSession } from "./webp.js";\n')
+        shutil.copyfile(RUNTIME / "webp.js", out / "webp.js")
     shaken = small.shaken
     print()
     print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules), small.audit()), end="")

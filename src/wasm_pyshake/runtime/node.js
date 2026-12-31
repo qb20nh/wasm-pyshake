@@ -11,14 +11,17 @@
 //              0 if no call used it, 1 if it is written before the first call, 2 if some
 //              call wrote it before reading it, and 3 if the program read it
 //   functions  gets the Python functions that ran
+//   python     a Python with Pillow, if the browser is to encode images. That does it here.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { MissingCode, PythonError, startInstance } from "./instance.js";
+import { execFileSync } from "node:child_process";
+import { MissingCode, PythonError, startInstance, Waiting } from "./instance.js";
+import { webpSession } from "./webp.js";
 
 const NEVER = 0xffffffff;
 const settings = JSON.parse(readFileSync(process.argv[2]));
-const { folder, small, full, inputs, outputs, cover, used, functions } = settings;
+const { folder, small, full, inputs, outputs, cover, used, functions, python } = settings;
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
 const starter = ([wasm, app]) => {
   let files;
@@ -56,6 +59,8 @@ const startNotes = () => {
   atStart ??= notes.slice();
   for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
 };
+const ran = new Set();
+const keepFunctions = () => instance?.functionsRan().split("\n").forEach((line) => line && ran.add(line));
 let total;
 const keepNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
@@ -67,16 +72,50 @@ const keepNotes = () => {
   }
 };
 
+// Node cannot encode images. stills.py makes the same kinds of files as a browser.
+const encoder = {
+  async encode(pictures, quality) {
+    const input = Buffer.concat([Buffer.from(JSON.stringify([pictures.map(({ width, height }) => [width, height]), quality]) + "\n"), ...pictures.map(({ pixels }) => Buffer.from(pixels.buffer))]);
+    const output = execFileSync(python, ["-m", "wasm_pyshake.stills"], { input, maxBuffer: 2 ** 31 });
+    const files = [];
+    for (let at = 0; at < output.length; ) {
+      const size = output.readUInt32LE(at);
+      files.push(new Uint8Array(output.subarray(at + 4, (at += 4 + size))));
+    }
+    return files;
+  },
+};
+
+/** Run a call again until it does not have to wait. */
+const callAndWait = async (data) => {
+  const session = python && webpSession(encoder);
+  for (;;) {
+    try {
+      if (!instance) {
+        instance = await start();
+        atStart = undefined;
+      }
+      if (used) startNotes();
+      return instance.call(data, session);
+    } catch (error) {
+      if (!(error instanceof Waiting)) throw error;
+      // What this try used counts too.
+      if (used) keepNotes();
+      if (cover) blocks += note(index);
+      if (functions) keepFunctions();
+      instance = undefined;
+      await error.promise;
+    }
+  }
+};
+
+let index = 0; // of the call
+let blocks = 0; // that it was the first to run
 const call = async (data) => {
   const line = {};
   let outcome;
   try {
-    if (!instance) {
-      instance = await start();
-      atStart = undefined;
-    }
-    if (used) startNotes();
-    outcome = instance.call(data);
+    outcome = await callAndWait(data);
   } catch (error) {
     if (error instanceof MissingCode) {
       line.missing = error.what || "code";
@@ -100,14 +139,14 @@ const call = async (data) => {
 
 const data = readFileSync(inputs);
 const lines = [];
-const ran = new Set();
-const keepFunctions = () => instance?.functionsRan().split("\n").forEach((line) => line && ran.add(line));
 for (let position = 0; position < data.length; ) {
   const size = data.readUInt32LE(position);
   position += 4 + size;
+  index = lines.length;
+  blocks = 0;
   const line = await call(data.subarray(position - size, position));
   if (used && instance) keepNotes();
-  if (cover && instance) line.blocks = note(lines.length);
+  if (cover && instance) line.blocks = blocks + note(index);
   lines.push(line);
 }
 if (functions) {
