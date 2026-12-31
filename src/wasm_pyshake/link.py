@@ -85,5 +85,5 @@ def link(toolchain: Toolchain, interpreter: Path, recipes: list[Recipe]) -> Path
         shutil.rmtree(folder / "moved")
 
     # The folders of the archives are named after what is in them.
-    key = [*flags, f"{STACK} {MOVE}", table, *(path.read_bytes() for path in [*code, library]), *map(str, archives)]
+    key = [*flags, f"{STACK} {MOVE}", table, *(path.read_bytes() for path in [*code, library, RUNTIME / "services.h"]), *map(str, archives)]
     return toolchain.cached("whole", key, build)

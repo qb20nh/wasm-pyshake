@@ -23,6 +23,9 @@ export class Waiting extends Error {
   }
 }
 
+// In services.h too.
+const STOP = -1000;
+
 /** What the C code gets if the browser does nothing for it. See webp.js and files.js. */
 const NO_SERVICES = {
   begin() {},
@@ -69,8 +72,19 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   let exports;
   let session = startServices;
   const services = {};
+  let waiting;
   for (const name of Object.keys(NO_SERVICES.imports)) {
-    services[name] = (...values) => session.imports[name](...values);
+    // C++ code can catch an exception from here, and go on. So this only tells the C
+    // code to stop by itself, which nothing can catch.
+    services[name] = (...values) => {
+      try {
+        return session.imports[name](...values);
+      } catch (error) {
+        if (!(error instanceof Waiting)) throw error;
+        waiting = error;
+        return STOP;
+      }
+    };
   }
   const module = await new Promise((resolve, reject) => {
     createModule({
@@ -101,7 +115,11 @@ export async function startInstance(createModule, wasm, app, record = false, sta
     try {
       return run();
     } catch (error) {
-      if (error instanceof Waiting) throw error;
+      if (waiting) {
+        error = waiting;
+        waiting = undefined;
+        throw error;
+      }
       const bytes = module.HEAPU8.slice(missing, module.HEAPU8.indexOf(0, missing));
       throw new MissingCode(new TextDecoder().decode(bytes), error);
     }

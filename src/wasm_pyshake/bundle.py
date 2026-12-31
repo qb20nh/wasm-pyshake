@@ -48,11 +48,15 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
             sources["zipimport"] = sources["zipimport"].replace(
                 "_frozen_importlib_external", "importlib._bootstrap_external"
             )
+            for path in STAND_INS.glob("*.py"):
+                sources[path.stem] = path.read_text("utf-8")
             # How Python was built is not known, and has no use here.
             sources["_sysconfigdata__emscripten_wasm32-emscripten"] = "build_time_vars = {}"
     return sources, packages
 
 
+# Python modules for C modules that a build cannot have.
+STAND_INS = Path(__file__).parent / "modules"
 # Where the files of packages seem to be.
 LIBRARY = "/lib"
 # These are not data.

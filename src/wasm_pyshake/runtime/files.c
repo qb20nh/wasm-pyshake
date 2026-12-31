@@ -12,10 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <wasi/api.h>
-
-int file_size(const char *path);
-void file_take(const char *path, void *target);
-int file_name(const char *path, int place, char *target, int size);
+#include "services.h"
 
 enum { NONE = -1, FOLDER = -2, FIRST = 3, MOST = 64 };
 
@@ -211,7 +208,7 @@ static int open_plain(char *name, int flags) {
             own->size = writes && (flags & O_TRUNC) ? 0 : own->size;
         } else if (size != FOLDER) {
             opened.data = malloc(size + 1);
-            file_take(name, opened.data);
+            answer(file_take(name, opened.data));
         }
         opened.path = strdup(name);
         files[i] = opened;

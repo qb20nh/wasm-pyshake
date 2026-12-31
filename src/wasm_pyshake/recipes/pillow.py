@@ -53,13 +53,12 @@ MISSING_ARGUMENT = {
 }  # fmt: skip
 
 
+SERVICES = Path(__file__).parent.parent / "runtime" / "services.h"
+
 # With ``--browser webp`` the browser encodes these files. ``webp_start`` tells whether.
 BROWSER_WEBP = {
     "/* Frame import ": '''/* The browser as an encoder. See webp.js of wasm-pyshake. */
-int webp_start(int width, int height);
-void webp_frame(const void *pixels, int time, float quality);
-int webp_finish(int end, int loop, uint32_t background, int still);
-void webp_take(void *target);
+#include "services.h"
 
 static void
 send_frame(Imaging im, int time, float quality) {
@@ -78,7 +77,7 @@ send_frame(Imaging im, int time, float quality) {
 
 static PyObject *
 receive_file(int end, int loop, uint32_t background, int still) {
-    PyObject *file = PyBytes_FromStringAndSize(NULL, webp_finish(end, loop, background, still));
+    PyObject *file = PyBytes_FromStringAndSize(NULL, answer(webp_finish(end, loop, background, still)));
     if (file) {
         webp_take(PyBytes_AS_STRING(file));
     }
@@ -145,6 +144,7 @@ def fixed_source(toolchain: Toolchain) -> Path:
     }
 
     changed["_webp.c"] = use_browser(changed["_webp.c"])
+    changed["services.h"] = SERVICES.read_text()
 
     def copy(folder: Path) -> None:
         shutil.copytree(original, folder, dirs_exist_ok=True)

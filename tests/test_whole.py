@@ -62,7 +62,7 @@ def test_every_module_that_the_full_build_can_import_starts(toolchain, tmp_path_
     build_whole(toolchain, Entry("imports_app", "run", None, {}), [folder], [], folder / "out")
     names = ["zipimport", "pkgutil", "importlib.resources", "importlib.metadata", "sysconfig", "inspect", "logging",
              "unittest", "tempfile", "zoneinfo", "email", "html.parser", "urllib.parse", "xml.etree.ElementTree",
-             "statistics", "fractions", "difflib", "textwrap", "string", "pprint", "copy", "argparse", "shutil"]  # fmt: skip
+             "socket", "urllib.request", "http.client", "asyncio", "statistics", "fractions", "difflib", "textwrap", "string", "pprint", "copy", "argparse", "shutil"]  # fmt: skip
     found = run(folder / "out", ("whole.wasm", "full.bin"), [{"name": name} for name in names]).outcomes
     assert {name: item.error for name, item in zip(names, found) if item.result != name} == {}
 
@@ -188,3 +188,20 @@ def run(data):
 
     assert (right, right_gzip, crc, adler) == (True, True, zlib.crc32(data), zlib.adler32(data))
     assert zlib.decompress(packed) == zlib.decompress(parts) == data
+
+
+def test_connections_fail_like_without_a_network(toolchain, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("network")
+    (folder / "network_app.py").write_text("""
+import socket, urllib.request
+def attempt(make):
+    try: return make()
+    except OSError as error: return type(error).__name__
+def run(x):
+    return repr([attempt(socket.socket), attempt(lambda: socket.create_connection(("example.com", 80))),
+                 attempt(lambda: urllib.request.urlopen("http://example.com")), socket.AF_INET.name])
+""")
+    build_whole(toolchain, Entry("network_app", "run", None, {}), [folder], [], folder / "out")
+    (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
+    assert found.error is None
+    assert eval(found.result) == ["OSError", "gaierror", "URLError", "AF_INET"]
