@@ -28,9 +28,9 @@ const { folder, small, full, inputs, outputs, cover, used, functions, python, fi
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
 const starter = ([wasm, app]) => {
   let files;
-  return () => {
+  return (session) => {
     files ??= [new WebAssembly.Module(readFileSync(join(folder, wasm))), readFileSync(join(folder, app))];
-    return startInstance(createModule, ...files, Boolean(functions));
+    return startInstance(createModule, ...files, Boolean(functions), session);
   };
 };
 const start = starter(small);
@@ -63,7 +63,7 @@ const startNotes = () => {
   for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
 };
 const ran = new Set();
-const keepFunctions = () => instance?.functionsRan().split("\n").forEach((line) => line && ran.add(line));
+const keepFunctions = (text = instance?.functionsRan() ?? "") => text.split("\n").forEach((line) => line && ran.add(line));
 let total;
 const keepNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
@@ -101,7 +101,7 @@ const callAndWait = async (data) => {
   for (;;) {
     try {
       if (!instance) {
-        instance = await start();
+        instance = await start(session);
         atStart = undefined;
       }
       if (used) startNotes();
@@ -126,16 +126,17 @@ const call = async (data) => {
   try {
     outcome = await callAndWait(data);
   } catch (error) {
+    // It did not start, but what it did until then helps to find out why.
+    if (functions && error.ran) keepFunctions(error.ran);
     if (error instanceof MissingCode) {
       line.missing = error.what || "code";
       instance = undefined;
       if (names) error.addFunction(names);
       if (startFull) {
-        fullInstance ??= await startFull();
         try {
           for (const session = await combine([store?.()]); ; ) {
             try {
-              outcome = (fullInstance ??= await startFull()).call(data, session);
+              outcome = (fullInstance ??= await startFull(session)).call(data, session);
               break;
             } catch (another) {
               if (!(another instanceof Waiting)) throw another;

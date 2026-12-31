@@ -176,14 +176,14 @@ class SmallBuild:
         self._shake(None)
         for _ in range(20):
             found = run(self.folder, (self.source, "candidate.bin"), self.new, functions=True)
-            if not found.functions:
-                raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
             self.functions |= found.functions
             self.lines |= found.lines
             before = len(self.names) + len(self.docs)
             self._learn_names(found.names)
             self.docs |= found.docs
             if len(self.names) + len(self.docs) == before:
+                if self.whole.entry not in {(module, name) for module, name, _ in self.functions}:
+                    raise SystemExit(f"The program does not start: {found.outcomes[0].error}")
                 return
             # The program went on without them, so what it did then does not count for much.
             self._shake(None)

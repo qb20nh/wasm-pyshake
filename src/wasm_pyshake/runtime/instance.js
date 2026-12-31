@@ -62,11 +62,12 @@ export class MissingCode extends Error {
  * @param wasm a WebAssembly.Module
  * @param app bytes of the Python code
  * @param record whether to note which Python functions run
+ * @param startServices what the browser does while the program starts, see ``call``
  */
-export async function startInstance(createModule, wasm, app, record = false) {
+export async function startInstance(createModule, wasm, app, record = false, startServices = NO_SERVICES) {
   const lines = [];
   let exports;
-  let session = NO_SERVICES;
+  let session = startServices;
   const services = {};
   for (const name of Object.keys(NO_SERVICES.imports)) {
     services[name] = (...values) => session.imports[name](...values);
@@ -107,12 +108,21 @@ export async function startInstance(createModule, wasm, app, record = false) {
   };
   const failure = () => new PythonError(new TextDecoder().decode(read()));
 
+  /** Text with the functions that ran since the start. Needs ``record``. */
+  const functionsRan = () => {
+    module._functions_ran();
+    return new TextDecoder().decode(read());
+  };
+
   // Ask now, so that this function counts as one that every build needs.
   const missing = module._missing_name();
   if (record) module._record_functions();
+  session.begin(() => module.HEAPU8.buffer);
   // Python reads its code from here for as long as it runs.
   if (guard(() => module._start_python(place(app))) === ERROR) {
-    throw lines.length ? new Error(lines.join("\n")) : failure();
+    const error = lines.length ? new Error(lines.join("\n")) : failure();
+    if (record) error.ran = functionsRan();
+    throw error;
   }
 
   // Every call starts from this memory. So no call can see what another one did,
@@ -143,10 +153,6 @@ export async function startInstance(createModule, wasm, app, record = false) {
       if (kind === ERROR) throw failure();
       return { text: kind === TEXT, bytes: read() };
     },
-    /** Text with the functions that ran since the start. Needs ``record``. */
-    functionsRan() {
-      module._functions_ran();
-      return new TextDecoder().decode(read());
-    },
+    functionsRan,
   };
 }

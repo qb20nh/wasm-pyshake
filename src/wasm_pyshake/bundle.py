@@ -111,6 +111,22 @@ def host_c_modules() -> dict[str, set[str]]:
     return modules
 
 
+# What a module uses to find out about line numbers.
+LINE_READERS = {
+    "co_firstlineno", "co_lines", "co_positions", "currentframe", "extract_stack", "extract_tb", "f_lineno",
+    "getframeinfo", "getinnerframes", "getouterframes", "tb_lineno", "walk_stack", "walk_tb",
+}  # fmt: skip
+
+
+def reads_lines(tree: ast.Module) -> bool:
+    """Whether a module looks at line numbers. Most often that is about its own ones."""
+    return any(
+        getattr(node, name, None) in LINE_READERS
+        for node in ast.walk(tree)
+        for name in {ast.Name: ("id",), ast.Attribute: ("attr",), ast.alias: ("name",)}.get(type(node), ())
+    )
+
+
 def without_line_tables(code: CodeType) -> CodeType:
     """Tracebacks do without line numbers: they are not worth their size."""
     constants = tuple(
@@ -138,7 +154,7 @@ def pack(
     for name, tree in modules.items():
         add_place(tree, name, name in packages)
         code = compile(tree, name, "exec", dont_inherit=True, optimize=0)
-        data = marshal.dumps(code if lines else without_line_tables(code))
+        data = marshal.dumps(code if lines or reads_lines(tree) else without_line_tables(code))
         size = -len(data) if name in packages else len(data)
         result += name.encode() + b"\0" + struct.pack("<i", size) + data
     return result

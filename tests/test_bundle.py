@@ -77,3 +77,13 @@ def test_modules_can_have_names_that_only_import_module_accepts(tmp_path):
         (tmp_path / "data" / f"{name}.py").write_text("")
     sources, packages = read_sources([tmp_path])
     assert sources.keys() == {"data", "data.unicode17-0-0"} and packages == {"data"}
+
+
+def test_a_module_that_looks_at_line_numbers_has_them():
+    def table(text):
+        ((_, _, code),) = unpack(pack(("a", "b"), {"a": ast.parse(text)}, set()))
+        return marshal.loads(code).co_linetable
+
+    assert table("import x\nx.y()") == b""
+    for text in ("import sys\nprint(sys._getframe().f_lineno)", "from traceback import extract_stack\nextract_stack()"):
+        assert table(text)

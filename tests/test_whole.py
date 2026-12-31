@@ -67,30 +67,59 @@ def test_every_module_that_the_full_build_can_import_starts(toolchain, tmp_path_
     assert {name: item.error for name, item in zip(names, found) if item.result != name} == {}
 
 
-def test_there_are_no_files(toolchain, tmp_path_factory):
+def test_files_are_only_below_tmp(toolchain, tmp_path_factory):
     folder = tmp_path_factory.mktemp("files")
     (folder / "files_app.py").write_text('''
-import io, os, pathlib, sys
+import os, pathlib, shutil, sys, tempfile
 def attempt(make):
     try: return repr(make())
     except OSError as error: return type(error).__name__
-def run(x):
-    path = "/tmp/a"
-    return "\\n".join(map(attempt, [
-        lambda: os.path.exists(path), lambda: os.path.isfile(__file__) if "__file__" in globals() else False,
-        lambda: os.access(path, os.R_OK), lambda: pathlib.Path(path).is_dir(), lambda: open(path), lambda: open(path, "w"),
-        lambda: os.stat(path), lambda: os.lstat(path), lambda: os.mkdir(path), lambda: os.listdir("/tmp"), lambda: os.unlink(path),
-        lambda: os.rename(path, path), lambda: os.readlink(path), lambda: os.path.realpath(path), lambda: os.getcwd(),
-        lambda: os.fstat(5), lambda: os.isatty(5), lambda: sys.stdout,
+def nothing():
+    path = "/data/a"
+    return list(map(attempt, [
+        lambda: os.path.exists(path), lambda: os.access(path, os.R_OK), lambda: pathlib.Path(path).is_dir(), lambda: open(path),
+        lambda: open(path, "w"), lambda: os.stat(path), lambda: os.mkdir(path), lambda: os.listdir("/data"), lambda: os.unlink(path),
+        lambda: os.rename(path, path), lambda: os.path.realpath(path), lambda: os.getcwd(), lambda: os.fstat(5), lambda: os.isatty(5),
+        lambda: sys.stdout,
     ]))
+def own():
+    found = []
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "a.txt")
+        with open(path, "w") as file: file.write("one\\ntwo\\n")
+        with open(path, "a") as file: file.write("three")
+        with open(path, "r+b") as file:
+            file.seek(4)
+            file.write(b"TWO")
+            file.seek(0)
+            found.append(file.read())
+        os.mkdir(os.path.join(folder, "in"))
+        os.replace(path, os.path.join(folder, "in", "b.txt"))
+        found += [os.listdir(folder), os.path.getsize(os.path.join(folder, "in", "b.txt")), os.path.exists(path)]
+        found.append(attempt(lambda: os.rmdir(os.path.join(folder, "in"))))
+        shutil.copy(os.path.join(folder, "in", "b.txt"), path)
+        found += [open(path).read(), attempt(lambda: open(path, "x"))]
+    found.append(os.path.exists(folder))
+    with tempfile.TemporaryFile() as file:
+        file.write(bytes(range(256)) * 1000)
+        file.truncate(1000)
+        file.seek(998)
+        found.append(file.read())
+    before = os.path.exists("/tmp/stays")
+    open("/tmp/stays", "w").close()
+    return [*found, before, os.path.exists("/tmp/stays")]
+def run(x): return repr([nothing(), own()])
 ''')
     build_whole(toolchain, Entry("files_app", "run", None, {}), [folder], [], folder / "out")
-    (found,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
+    outcomes = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}] * 2, jobs=1).outcomes
     missing = "FileNotFoundError"
-    assert (found.result or found.error).splitlines() == [
-        "False", "False", "False", "False", missing, "OSError", missing, missing, missing, missing, missing,
-        missing, missing, "'/tmp/a'", "'/'", "OSError", "False", "None",
-    ]  # fmt: skip
+    for found in outcomes:
+        assert found.error is None
+        nothing, own = eval(found.result)
+        assert nothing == ["False", "False", "False", missing, "OSError", missing, "OSError", missing, missing, missing,
+                           "'/data/a'", "'/'", "OSError", "False", "None"]  # fmt: skip
+        assert own == [b"one\nTWO\nthree", ["in"], 13, False, "OSError", "one\nTWO\nthree", "FileExistsError", False,
+                       bytes([998 % 256, 999 % 256]), False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):
@@ -129,7 +158,7 @@ def read():
 ''')
     (folder / "pack" / "more" / "text.txt").write_text("한글\nlines\n", "utf-8")
     (folder / "pack" / "bytes.bin").write_bytes(bytes(range(256)) * 300)
-    (folder / "data_app.py").write_text("import pack\ndef run(x): return repr(pack.read())\n")
+    (folder / "data_app.py").write_text("import pack\nEARLY = pack.read()\ndef run(x): return repr(pack.read() if pack.read() == EARLY else 0)\n")
     whole = build_whole(toolchain, Entry("data_app", "run", None, {}), [(folder, "pack"), folder], [], folder / "out")
     assert set(whole.files) == {"/lib/pack/more/text.txt", "/lib/pack/bytes.bin"}
     found = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}] * 2, jobs=1)

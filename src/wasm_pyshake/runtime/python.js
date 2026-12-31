@@ -35,7 +35,7 @@ export function createPython({ createModule, small, full, names, session = async
         const [own, services] = await Promise.all([files ?? load(build, name), session(name === "full")]);
         files = own;
         const run = async () => {
-          instance ??= await startInstance(createModule, files.wasm, files.app);
+          instance ??= await startInstance(createModule, files.wasm, files.app, false, services);
           return instance.call(data, services);
         };
         try {

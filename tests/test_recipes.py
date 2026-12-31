@@ -11,3 +11,7 @@ def test_names_in_c_finds_lookups_but_not_messages():
     '''
     names = names_in_c(text)
     assert names == {"size", "_generic_init_subclass", "typing", "collections.abc", "Mapping", "__orig_bases__"}
+
+
+def test_names_in_calls_with_other_calls_inside():
+    assert names_in_c('PyObject_CallMethodOneArg(copyreg, &_Py_ID(_slotnames), cls); PyObject_GetAttrString(a, "b");') == {"_slotnames", "b"}

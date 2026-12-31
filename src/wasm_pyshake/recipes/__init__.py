@@ -36,15 +36,16 @@ class Recipe:
 
 # Calls in which C code gives the name of a Python object, or of a module.
 C_LOOKUP = re.compile(
-    r"_Py_ID\((\w+)\)|\b\w*(?:AttrString|CallMethod\w*|call_typing_\w+|ImportModule\w*|cache_import\w*|IMPORT_GLOBAL|INTERN_STRING|InternFromString)\(([^;]*?)\)"
+    r"\b\w*(?:AttrString|CallMethod\w*|call_typing_\w+|ImportModule\w*|cache_import\w*|IMPORT_GLOBAL|INTERN_STRING|InternFromString)\(([^;]*?)\)"
 )
+C_NAME = re.compile(r"_Py_ID\((\w+)\)")
 
 
 def names_in_c(text: str) -> set[str]:
     """Names of Python objects that this C code looks up."""
-    names = set()
-    for match in C_LOOKUP.finditer(text):
-        names |= {match[1]} if match[1] else set(re.findall(r'"([A-Za-z_][\w.]*)"', match[2]))
+    names = set(C_NAME.findall(text))
+    for arguments in C_LOOKUP.findall(text):
+        names |= set(re.findall(r'"([A-Za-z_][\w.]*)"', arguments))
     return names
 
 
