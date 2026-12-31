@@ -69,10 +69,9 @@ class SmallBuild:
 
     def _shake(self, functions: set[Function] | None, named: bool = False) -> None:
         whole = self.whole
-        names = whole.c_names | self.names
         modules = sorted(self.names & whole.sources.keys())
         roots = [whole.entry, *((name, "") for name in modules)]
-        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, names, functions, named)
+        self.shaken = shake(roots, whole.sources, whole.packages, whole.c_modules, whole.c_names, self.names, functions, named)
         data = pack(whole.entry, self.shaken.modules, self.shaken.packages, self.shaken.removed, self.absent)
         name = "candidate.bin" if functions is None else "app.bin"
         (self.folder / name).write_bytes(data)

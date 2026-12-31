@@ -79,6 +79,7 @@ def shake(
     packages: set[str],
     c_modules: dict[str, set[str] | None],
     c_names: Set[str] = frozenset(),
+    names: Set[str] = frozenset(),
     ran: Set[Function] | None = None,
     named: bool = False,
 ) -> Shaken:
@@ -91,12 +92,18 @@ def shake(
         c_modules: names defined by each module built into the interpreter,
             or None if they are not known
         c_names: names and modules that C code looks up by itself
+        names: names that the program puts together while it runs. Everything with
+            such a name stays
         ran: if given, all other functions lose their bodies
         named: whether what is left of them has their name
     """
     options = Options()
     while True:
         shaker = Shaker(sources, packages, c_modules, options, ran, named)
+        shaker.names = names
+        for name in names:
+            shaker.use_attribute(name)
+            shaker.pass_module(name)
         for name in c_names:
             shaker.use_attribute(name)
             shaker.pass_module(name)
@@ -342,6 +349,7 @@ class Shaker:
         self.passed: set[str] = set()
         self.queue: list = []
         self.missing: set[str] = set()  # imports of modules that are not in sources
+        self.names: Set[str] = frozenset()
         self.reflection: set[tuple[str, int, str]] = set()
         self.reads: set[str] = set()  # attributes that the program itself reads
 
@@ -385,6 +393,8 @@ class Shaker:
         self.reasons[name] = self.current
         for item in module.always:
             self._keep(item, module)
+        for wanted in sorted(self.names & module.scope.keys()):
+            self.use_name(module, wanted)
         if name in self.passed:
             self._use_passed(module)
 
@@ -642,9 +652,7 @@ class Shaker:
             self._trim_all(module)
             module.tree.body = self._filter(module.tree.body)
             modules[name] = ast.fix_missing_locations(module.tree)
-        removed |= {
-            part for name in self.modules.sources if name not in modules for part in (name, name.rpartition(".")[2])
-        }
+        removed |= self.modules.sources.keys() - modules.keys()
         packages = self.modules.packages & modules.keys()
         notes = [f"{module}:{line} {what}" for module, line, what in sorted(self.reflection)]
         return Shaken(modules, packages, self.missing, removed, notes, self.reasons)

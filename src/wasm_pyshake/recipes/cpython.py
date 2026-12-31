@@ -110,7 +110,16 @@ def edits(folder: Path) -> dict[str, str]:
         "    if (status == FROZEN_NOT_FOUND || status == FROZEN_DISABLED) {\n"
         "        pyshake_missing(name);\n        Py_RETURN_NONE;\n",
     )
+    # Nor may a module from an unexpected place seem to lack a name.
+    modules = replace_once(
+        MISSING + read("Objects/moduleobject.c"),
+        "    attr = _PyObject_GenericGetAttrWithDict((PyObject *)m, name, NULL, suppress);\n"
+        "    if (attr) {\n        return attr;\n    }\n",
+        "    attr = _PyObject_GenericGetAttrWithDict((PyObject *)m, name, NULL, suppress);\n"
+        "    if (attr) {\n        return attr;\n    }\n    pyshake_missing(name);\n",
+    )
     return {
+        "Objects/moduleobject.c": modules,
         "Python/bltinmodule.c": builtins,
         "Python/codecs.c": codecs,
         "Python/pylifecycle.c": lifecycle,

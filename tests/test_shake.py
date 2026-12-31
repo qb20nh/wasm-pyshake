@@ -425,3 +425,16 @@ def test_a_module_alone_can_be_a_root():
     extra = {"app": "def run(x): return x", "helper": "VALUE = 1"}
     result = shake([("app", "run"), ("helper", "")], sources | extra, packages, host_c_modules())
     assert "helper" in result.modules
+
+
+def test_names_that_the_program_put_together_stay_everywhere():
+    from shaking import host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    helper = "def size(): return 1\nclass A:\n    def size(self): return 2\nUSED = A\ndef lost(): pass"
+    extra = {"app": "import helper\ndef run(x): return helper.USED", "helper": helper}
+    roots = [("app", "run")]
+    before = shake(roots, sources | extra, packages, host_c_modules())
+    after = shake(roots, sources | extra, packages, host_c_modules(), names={"size"})
+    assert "size" in before.removed and "size" not in after.removed
+    assert text(after, "helper").count("def size") == 2 and "lost" in after.removed

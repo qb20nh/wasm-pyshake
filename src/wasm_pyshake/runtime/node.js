@@ -87,5 +87,5 @@ if (functions) {
   keepFunctions();
   writeFileSync(functions, [...ran].join("\n"));
 }
-if (cover) writeFileSync(cover, Buffer.from(first.buffer));
+if (cover) writeFileSync(cover, first ? Buffer.from(first.buffer) : "");
 writeFileSync(outputs, lines.map((line) => JSON.stringify(line) + "\n").join(""));

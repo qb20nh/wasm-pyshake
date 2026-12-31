@@ -64,6 +64,19 @@ __attribute__((noinline, noreturn)) void pyshake_stop(const char *kind, const ch
     __builtin_trap();
 }
 
+/* Whether importlib asks. ``from a import b`` first looks for a name in ``a``,
+ * and only then for a module. All such names are known and in the build. */
+static int importing(void) {
+    PyFrameObject *frame = PyEval_GetFrame();
+    if (!frame) {
+        return 1;
+    }
+    PyCodeObject *code = PyFrame_GetCode(frame);
+    int result = PyUnicode_EqualToUTF8(code->co_name, "_handle_fromlist");
+    Py_DECREF(code);
+    return result;
+}
+
 /* Stop if ``name`` was left out, so that JavaScript can use the full build. The
  * program could otherwise go on without it. bundle.py makes the filter. */
 void pyshake_missing(PyObject *name) {
@@ -81,7 +94,7 @@ void pyshake_missing(PyObject *name) {
     for (int i = 0; i < 7 && found; i++, place += step) {
         found = filter[8 + place % bits / 8] >> (place % bits % 8) & 1;
     }
-    if (found) {
+    if (found && !importing()) {
         pyshake_stop("name ", (const char *)text);
     }
     Py_DECREF(bytes);

@@ -131,7 +131,10 @@ def run(
         mine = [
             NEVER if call == NEVER else number + call * jobs for call in memoryview(marks).cast("I")
         ]
-        first = [min(pair) for pair in zip(first, mine, strict=True)] if first else mine
+        if mine and first:
+            first = [min(pair) for pair in zip(first, mine, strict=True)]
+        else:  # A part has no marks if all its calls needed other code.
+            first = first or mine
         for line in text.splitlines():
             module, name, number_of_line = line.split("\t")
             names.add((module, name, int(number_of_line)))

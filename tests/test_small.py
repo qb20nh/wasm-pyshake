@@ -16,6 +16,8 @@ SOURCE = '''
 import gc
 import importlib
 import math
+import sys
+from shapes import circle
 
 count = 0
 cache = {}
@@ -37,6 +39,8 @@ def run(way, x):
     global count
     count += 1
     match way:
+        case "submodule":
+            return circle.NAME
         case "plain":
             return str(x + 1)
         case "branch":
@@ -55,6 +59,11 @@ def run(way, x):
             return str(hasattr(importlib.import_module(__name__), "hand" + "ler_b"))
         case "import":
             return str(importlib.import_module("other" + "_mod").VALUE)
+        case "module":
+            try:
+                return sys.modules["sha" + "pes"].unused()
+            except AttributeError:
+                return "lost"
         case "count":
             return str(count)
         case "loops":
@@ -77,10 +86,14 @@ def built(toolchain, tmp_path_factory):
     folder = tmp_path_factory.mktemp("small")
     (folder / "paths_app.py").write_text(SOURCE)
     (folder / "other_mod.py").write_text("VALUE = 5\n")
+    (folder / "shapes").mkdir()
+    (folder / "shapes" / "__init__.py").write_text("def ring(): return circle\ndef unused(): return 'found'\n")
+    # The name "circle" is also that of a function that is left out.
+    (folder / "shapes" / "circle.py").write_text("NAME = 'round'\ndef circle(): pass\n")
     out = folder / "out"
     whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [folder], [], out)
     small = SmallBuild(toolchain, whole)
-    small.add([call("plain", 1), call("plain", 2), call("branch", 5), call("count", 0), call("loops", 2)])
+    small.add([call("submodule", 0), call("plain", 1), call("plain", 2), call("branch", 5), call("count", 0), call("loops", 2)])
     small.measure()
     small.write(insurance=0)
     return out
@@ -95,15 +108,17 @@ def outcome(built, *calls, full=FULL):
 
 
 def test_measured_inputs_need_only_the_small_build(built):
-    calls = [call("plain", 1), call("branch", 5)]
+    calls = [call("plain", 1), call("branch", 5), call("submodule", 0)]
     found = outcome(built, *calls)
-    assert [(item.result, item.missing) for item in found] == [("2", None), ("small", None)]
+    assert [(item.result, item.missing) for item in found] == [
+        ("2", None), ("small", None), ("round", None)
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize("way, x, result", [
     ("branch", 5000, "big"), ("c", 2, "0.2846828704729196"), ("getattr", 2, "bb"), ("swallowed", 2, "bb"),
     ("hasattr", 0, "True"), ("import", 0, "5"), ("collect", 0, "True"), ("upper", 1, "STRASSEx"),
-    ("plain", 10**30, str(10**30 + 1)),
+    ("plain", 10**30, str(10**30 + 1)), ("module", 0, "found"),
 ])  # fmt: skip
 def test_missing_code_reruns_with_the_full_build(built, way, x, result):
     (found,) = outcome(built, call(way, x))
