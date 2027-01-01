@@ -353,9 +353,15 @@ int __syscall_renameat(int folder, intptr_t path, int other_folder, intptr_t oth
 }
 
 static int resize(struct own *item, int64_t size) {
+    if (size < 0) {
+        return -EINVAL;
+    }
+    if (size > INT32_MAX / 2) {
+        return -EFBIG; /* more than there can be, also in the sums below */
+    }
     if (size > item->room) {
         int64_t room = size + size / 2 + 64;
-        char *data = room < INT32_MAX ? realloc(item->data, room) : NULL;
+        char *data = realloc(item->data, room);
         if (!data) {
             return -ENOSPC;
         }

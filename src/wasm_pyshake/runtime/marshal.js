@@ -92,3 +92,17 @@ function utf8(text) {
   }
   return Uint8Array.from(bytes);
 }
+
+/** The text that ``utf8`` turned into bytes, or Python, with all its characters. */
+export function decodeText(bytes) {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true }); // keeps U+FEFF at the start
+  let text = "";
+  let from = 0;
+  // Only half of a surrogate pair begins with these two bytes, and a decoder would replace it.
+  for (let i = bytes.indexOf(0xed); i >= 0; i = bytes.indexOf(0xed, i + 1)) {
+    if (bytes[i + 1] < 0xa0) continue;
+    text += decoder.decode(bytes.subarray(from, i)) + String.fromCharCode(0xd000 | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63));
+    from = i + 3;
+  }
+  return text + decoder.decode(bytes.subarray(from));
+}

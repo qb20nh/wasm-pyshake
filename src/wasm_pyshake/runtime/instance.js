@@ -1,6 +1,7 @@
 // One running interpreter.
 import { dataNotes, prepareData, restorer } from "./exact.js";
 import { startFrozen } from "./frozen.js";
+import { decodeText } from "./marshal.js";
 
 const TEXT = 1;
 const ERROR = 2;
@@ -132,7 +133,7 @@ export async function startInstance(createModule, wasm, app, record = false, sta
       const start = module._result_data();
       return module.HEAPU8.slice(start, start + module._result_size());
     });
-  const failure = () => new PythonError(new TextDecoder().decode(read()));
+  const failure = () => new PythonError(decodeText(read()));
 
   /** Text with the functions that ran since the start. Needs ``record``. */
   const functionsRan = () => {

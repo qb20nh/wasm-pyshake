@@ -116,11 +116,12 @@ def known_value(test: ast.expr) -> bool | None:
             return None if value is None else not value
         case ast.BoolOp(op=op, values=values):
             decisive = isinstance(op, ast.Or)
-            outcomes = [known_value(value) for value in values]
-            if decisive in outcomes:
-                return decisive
-            if None not in outcomes:
-                return not decisive
+            for value in values:
+                outcome = known_value(value)
+                # Python runs what is not known, even if a later part decides.
+                if outcome is None or outcome == decisive:
+                    return outcome
+            return not decisive
     return None
 
 

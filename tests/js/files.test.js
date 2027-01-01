@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileStore, foldersOf, plainPath } from "../../src/wasm_pyshake/runtime/files.js";
+import { createSession, fileStore, foldersOf, plainPath } from "../../src/wasm_pyshake/runtime/files.js";
 import { Waiting } from "../../src/wasm_pyshake/runtime/instance.js";
 
 const SIZES = { "/lib/a/one.txt": 3, "/lib/a/b/two.txt": 1, "/lib/c.txt": 0 };
@@ -46,4 +46,16 @@ test("names in a folder come one by one", () => {
   assert.equal(file_name(at("/lib/a"), 1, 100, 50), 7);
   assert.equal(new TextDecoder().decode(memory.slice(100, 108)), "one.txt\0");
   assert.equal(file_name(at("/lib/a"), 2, 100, 50), -1);
+});
+
+test("files can have any name", async (context) => {
+  const asked = [];
+  const path = "/lib/a b/x#1?%41.txt";
+  context.mock.method(globalThis, "fetch", async (url) => {
+    asked.push(url.href);
+    return new Response(url.href.endsWith("files.json") ? JSON.stringify({ sizes: { [path]: 1 }, first: [path] }) : "x");
+  });
+  await createSession("https://example.com/dist/");
+  const { pathname, search, hash } = new URL(asked[1]);
+  assert.deepEqual([decodeURIComponent(pathname), search, hash], [`/dist/files${path}`, "", ""]);
 });

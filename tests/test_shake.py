@@ -278,6 +278,23 @@ def test_c_module_fallback_is_settled():
     assert text(result).count("add") == 2
 
 
+@pytest.mark.parametrize("test", [
+    "touch() and TYPE_CHECKING", "touch() or not TYPE_CHECKING", "not (touch() and TYPE_CHECKING)",
+    "TYPE_CHECKING and touch()", "not TYPE_CHECKING or touch()", "not TYPE_CHECKING and touch()",
+])
+def test_conditions_run_as_much_as_before(test):
+    assert_same(f"""
+        from typing import TYPE_CHECKING
+        seen = []
+        def touch():
+            seen.append(1)
+            return True
+        def run(x):
+            if {test}: seen.append(2)
+            return seen, 3 if {test} else 4
+    """, 1)
+
+
 def test_import_of_absent_module_takes_the_other_branch():
     assert_same("""
         try:

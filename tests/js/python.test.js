@@ -88,3 +88,15 @@ test("each call starts from the same memory, also when calls overlap", async () 
   const results = await Promise.all(["a", "b", "c"].map((value) => ask(python, value)));
   assert.deepEqual(results.map(([value]) => value), ["a1", "b1", "c1"]);
 });
+
+test("text comes back as Python had it", async () => {
+  const shown = async (...bytes) => {
+    const createModule = async (options) => {
+      const module = await program(() => "x")(options);
+      return { ...module, _call: () => (module.HEAPU8.set(bytes, 2000), 1), _result_size: () => bytes.length };
+    };
+    return createPython({ createModule, small: build(1) }).call({});
+  };
+  assert.equal(await shown(0xef, 0xbb, 0xbf, 0x61), "\ufeffa");
+  assert.equal(await shown(0x61, 0xed, 0xa0, 0x80, 0xed, 0x95, 0x9c, 0xed, 0xbf, 0xbf), "a\ud800한\udfff");
+});

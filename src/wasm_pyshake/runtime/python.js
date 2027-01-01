@@ -1,5 +1,5 @@
 // Calls the entry function of a program that wasm-pyshake built.
-import { encode } from "./marshal.js";
+import { decodeText, encode } from "./marshal.js";
 import { MissingCode, PythonError, startInstance, Waiting } from "./instance.js";
 import { createSession } from "./services.js";
 
@@ -94,7 +94,7 @@ export function createPython({ createModule, small, full, names, session = async
      */
     async call(kwargs) {
       const { text, bytes } = await callRaw(encode(kwargs));
-      return text ? new TextDecoder().decode(bytes) : bytes;
+      return text ? decodeText(bytes) : bytes;
     },
   };
 }

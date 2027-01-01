@@ -97,7 +97,7 @@ export async function createSession(base) {
     };
     const make = async () => {
       const { sizes, first } = await (await get("files.json")).json();
-      const load = async (path) => new Uint8Array(await (await get(`files${encodeURI(path)}`)).arrayBuffer());
+      const load = async (path) => new Uint8Array(await (await get(`files${path.split("/").map(encodeURIComponent).join("/")}`)).arrayBuffer());
       const store = fileStore(sizes, load);
       await store.preload(first);
       return store;

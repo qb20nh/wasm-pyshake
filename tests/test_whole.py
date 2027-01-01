@@ -101,9 +101,16 @@ def own():
         shutil.copy(os.path.join(folder, "in", "b.txt"), path)
         found += [open(path).read(), attempt(lambda: open(path, "x"))]
     found.append(os.path.exists(folder))
+    open("/tmp/large", "w").close()
     with tempfile.TemporaryFile() as file:
         file.write(bytes(range(256)) * 1000)
         file.truncate(1000)
+        file.seek(998)
+        found.append(file.read())
+        # None of these may change the file, or what is next to it in memory.
+        sizes = [-1, -2**40, 2**62, 2**63 - 1]
+        found.append([attempt(lambda: os.ftruncate(file.fileno(), size)) for size in sizes] + [attempt(lambda: os.truncate("/tmp/large", -1))])
+        os.ftruncate(file.fileno(), 1002)
         file.seek(998)
         found.append(file.read())
     before = os.path.exists("/tmp/stays")
@@ -120,7 +127,7 @@ def run(x): return repr([nothing(), own()])
         assert nothing == ["False", "False", "False", missing, "OSError", missing, "OSError", missing, missing, missing,
                            "'/data/a'", "'/'", "OSError", "False", "None"]  # fmt: skip
         assert own == [b"one\nTWO\nthree", ["in"], 13, False, "OSError", "one\nTWO\nthree", "FileExistsError", False,
-                       bytes([998 % 256, 999 % 256]), False, True]  # fmt: skip
+                       bytes([998 % 256, 999 % 256]), ["OSError"] * 5, bytes([998 % 256, 999 % 256, 0, 0]), False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):
