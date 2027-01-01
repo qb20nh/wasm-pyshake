@@ -223,6 +223,8 @@ class Modules(dict[str, Module]):
         index(module, module.tree.body)
         if not is_standard(name):
             module.always += imports_for_effect(module, self.sources[name])
+            if module.is_package:
+                module.always += own_c_modules(module, self.c_modules)
         return module
 
 
@@ -351,6 +353,21 @@ def imports_for_effect(module: Module, source: str) -> list[ast.stmt]:
         for item in items
         if isinstance(item, ast.Import if module.is_package else (ast.Import, ast.ImportFrom))
         and name not in mentioned
+    ]
+
+
+def own_c_modules(module: Module, c_modules: Set[str]) -> list[ast.stmt]:
+    """Imports of C modules by the package that they belong to.
+
+    Such modules can import each other in a circle, and then only work in this order.
+    """
+    own = {name for name in c_modules if name.startswith(f"{module.name}.")}
+    return [
+        item
+        for items in module.scope.values()
+        for item in items
+        if isinstance(item, ast.ImportFrom)
+        and own & {base := absolute_name(module, item), f"{base}.{item.names[0].name}"}
     ]
 
 
@@ -609,6 +626,7 @@ class Shaker:
         # Statements that stay if something other than a decorator mentions a name.
         self.registered: dict[str, list] = defaultdict(list)
         self.mentions: dict[str, set[int]] = defaultdict(set)
+        self.loads: dict[str, set] = {}
         self.decorators: set[int] = set()  # ids of all nodes in the ones that register
 
     # Finding what is reachable
@@ -657,7 +675,10 @@ class Shaker:
         ):
             self.use_name(self.modules["__future__"], "annotations")
         for item in module.decorated:
-            self._follow_decorators(item, module)
+            self._follow(self._registers(item, module), item, module)
+        if not is_standard(name):
+            for other, item in self._own_imports(module):
+                self._follow(self._registers_when_loaded(other), item, module)
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -705,12 +726,11 @@ class Shaker:
                 return found
         return None
 
-    def _follow_decorators(self, item: ast.stmt, module: Module) -> None:
-        """Keep what a decorator puts somewhere, if the program looks there.
-
-        Nothing needs to mention such a function. So this looks at what the decorator does,
-        or, if it is a method such as ``app.route``, at whether its object stays.
-        """
+    def _registers(self, item: ast.stmt, module: Module) -> set[str | tuple[str, str]]:
+        """What the program must use for the decorators of ``item`` to matter: a name that
+        something is put into, or a module and the name of an object in it, such as an
+        ``app`` with ``@app.route``. Nothing needs to mention ``item`` itself."""
+        keys: set[str | tuple[str, str]] = set()
         for decorator in item.decorator_list:
             function = decorator.func if isinstance(decorator, ast.Call) else decorator
             owner, name = module, getattr(function, "id", None)
@@ -721,26 +741,55 @@ class Shaker:
                     root = root.func if isinstance(root, ast.Call) else root.value
                 if target is None and isinstance(root, ast.Name):
                     if found := self._definition(module, root.id):
-                        key = (found[0].name, found[1])
-                        if key in self.used:
-                            self._keep(item, module)
-                        else:
-                            self.followers[key].append((item, module))
+                        keys.add((found[0].name, found[1]))
                     continue
                 owner, name = self.modules.get(target), function.attr
             found = owner and name and self._definition(owner, name)
-            if not found:
-                continue
-            for definition in found[0].scope[found[1]]:
-                if not isinstance(definition, (*FUNCTIONS, ast.ClassDef)):
-                    continue
-                if places := registries(definition):
+            for definition in found[0].scope[found[1]] if found else []:
+                if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
                     self.decorators |= {id(node) for node in ast.walk(definition)}
-                for place in places:
-                    if self.mentions[place] - self.decorators:
-                        self._keep(item, module)
-                    else:
-                        self.registered[place].append((item, module))
+                    keys |= places
+        return keys
+
+    def _registers_when_loaded(self, name: str) -> set[str | tuple[str, str]]:
+        """The same for all of a module, and for those of its package that it loads."""
+        if name not in self.loads:
+            self.loads[name] = set()  # Modules can import each other.
+            module = self.modules[name]
+            for item in module.decorated:
+                self.loads[name] |= self._registers(item, module)
+            for other, _ in self._own_imports(module):
+                self.loads[name] |= self._registers_when_loaded(other)
+        return self.loads[name]
+
+    def _own_imports(self, module: Module) -> list[tuple[str, ast.stmt]]:
+        """Modules of the same package that a module imports, with the statements."""
+        top = module.name.split(".")[0]
+        found = []
+        for item in (item for items in module.scope.values() for item in items):
+            if isinstance(item, ast.Import):
+                names = [item.names[0].name]
+            elif isinstance(item, ast.ImportFrom):
+                base = absolute_name(module, item)
+                names = [base, f"{base}.{item.names[0].name}"]
+            else:
+                continue
+            found += [(name, item) for name in names if name in self.modules and name.split(".")[0] == top and name != module.name]
+        return found
+
+    def _follow(self, keys: Set[str | tuple[str, str]], item: ast.stmt, module: Module) -> None:
+        """Keep ``item`` if the program uses one of these, now or later."""
+        for key in keys:
+            if isinstance(key, tuple):
+                used = key in self.used
+                waiting = self.followers
+            else:
+                used = self.mentions[key] - self.decorators
+                waiting = self.registered
+            if used:
+                self._keep(item, module)
+            else:
+                waiting[key].append((item, module))
 
     def _mention(self, node: ast.Name | ast.Attribute) -> None:
         name = node.id if isinstance(node, ast.Name) else node.attr

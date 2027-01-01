@@ -861,3 +861,20 @@ def test_single_dispatch_keeps_its_versions():
         def _text(x): return "text"
         def run(x): return show(x), show("a"), show(1.5)
     """, 1)
+
+
+def test_modules_that_register_something_are_loaded_although_nothing_uses_them():
+    tools, decorator, _ = REGISTRIES["dictionary"]
+    assert_same("import kit\nfrom kit.tools import table\ndef run(x): return sorted(table)", 1, **{
+        "kit": "from . import more, other\n", "kit.tools": tools, "kit.other": "def nothing(): pass\n",
+        "kit.more": "from . import deep\n", "kit.deep": f"from .tools import keep\n{decorator}\ndef hidden(): return 1\n",
+    })  # fmt: skip
+
+
+def test_a_package_loads_its_c_modules_in_the_same_order():
+    from shaking import dedent, host_c_modules, shake, stdlib
+
+    sources, packages = stdlib()
+    extra = {"app": "import kit\ndef run(x): return kit.second", "kit": "from kit._one import first\nfrom ._two import second\nfrom _heapq import heappop\n"}
+    result = shake([("app", "run")], sources | extra, packages | {"kit"}, host_c_modules() | {"kit._one": None, "kit._two": None})
+    assert ast.unparse(result.modules["kit"]) == "from kit._one import first\nfrom ._two import second"
