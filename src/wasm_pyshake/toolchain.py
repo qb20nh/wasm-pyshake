@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import shlex
@@ -10,8 +11,9 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 
@@ -40,8 +42,14 @@ class Toolchain:
         done = folder / ".unpacked"
         if done.exists():
             return folder
-        print(f"Fetching {name}", flush=True)
-        archive = self.work / f"{name}.tar.gz"
+        with self._alone(name):
+            if not done.exists():
+                self._download(folder, done, sha256, url)
+        return folder
+
+    def _download(self, folder: Path, done: Path, sha256: str, url: str) -> None:
+        print(f"Fetching {folder.name}", flush=True)
+        archive = self.work / f"{folder.name}.tar.gz"
         with urllib.request.urlopen(url) as source, archive.open("wb") as target:
             shutil.copyfileobj(source, target)
         found = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -52,7 +60,6 @@ class Toolchain:
             files.extractall(folder, _without_top_folder(files), filter="data")
         archive.unlink()
         done.touch()
-        return folder
 
     def run(self, *command: str | Path, log: str, cwd: Path | None = None, **variables: str) -> None:
         """Run a command, and show the end of its output only when it fails."""
@@ -96,13 +103,23 @@ class Toolchain:
             data = part.encode("utf-8", "surrogateescape") if isinstance(part, str) else part
             digest.update(len(data).to_bytes(8) + data)
         folder = self.work / f"{name}-{digest.hexdigest()[:12]}"
-        if not (folder / ".built").exists():
-            print(f"Building {name}", flush=True)
-            shutil.rmtree(folder, ignore_errors=True)
-            folder.mkdir()
-            build(folder)
-            (folder / ".built").touch()
+        if (folder / ".built").exists():
+            return folder
+        with self._alone(folder.name):
+            if not (folder / ".built").exists():
+                print(f"Building {name}", flush=True)
+                shutil.rmtree(folder, ignore_errors=True)
+                folder.mkdir()
+                build(folder)
+                (folder / ".built").touch()
         return folder
+
+    @contextmanager
+    def _alone(self, name: str) -> Iterator[None]:
+        """Wait until no other build that shares this folder makes the same thing."""
+        with (self.work / f"{name}.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
     def compile(self, name: str, flags: list[str], sources: list[Path], root: Path) -> Path:
         """One archive with all ``sources``. ``root`` has every file they include."""

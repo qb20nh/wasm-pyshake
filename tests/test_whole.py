@@ -121,6 +121,14 @@ def own():
             same.seek(4)
             file.write(b"X")
         found.append([*parts, file.read(), fcntl.fcntl(file, fcntl.F_DUPFD, 20)])
+    with tempfile.TemporaryDirectory() as folder:
+        for name in ("empty", "full", "full/in", "other"): os.mkdir(f"{folder}/{name}")
+        for name in ("file", "full/a", "full/in/b"):
+            with open(f"{folder}/{name}", "w") as file: file.write(name)
+        def rename(one, other): return attempt(lambda: os.rename(f"{folder}/{one}", f"{folder}/{other}"))
+        def names(): return sorted(str(path.relative_to(folder)) for path in pathlib.Path(folder).rglob("*"))
+        found.append([rename("empty", "full"), rename("empty", "file"), rename("file", "empty"), rename("full", "full/in/c"), rename("full", "full"), names()])
+        found.append([rename("empty", "other"), rename("full", "other"), names(), open(f"{folder}/other/in/b").read()])
     before = os.path.exists("/tmp/stays")
     open("/tmp/stays", "w").close()
     return [*found, before, os.path.exists("/tmp/stays")]
@@ -136,7 +144,10 @@ def run(x): return repr([nothing(), own()])
                            "'/data/a'", "'/'", "OSError", "False", "None"]  # fmt: skip
         assert own == [b"one\nTWO\nthree", ["in"], 13, False, "OSError", "one\nTWO\nthree", "FileExistsError", False,
                        bytes([998 % 256, 999 % 256]), ["OSError"] * 5, bytes([998 % 256, 999 % 256, 0, 0]),
-                       [b"a", b"b", 2, b"a", b"f", 20], False, True]  # fmt: skip
+                       [b"a", b"b", 2, b"a", b"f", 20],
+                       ["OSError", "NotADirectoryError", "IsADirectoryError", "OSError", "None",
+                        ["empty", "file", "full", "full/a", "full/in", "full/in/b", "other"]],
+                       ["None", "None", ["file", "other", "other/a", "other/in", "other/in/b"], "full/in/b"], False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):

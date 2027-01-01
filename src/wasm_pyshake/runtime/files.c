@@ -341,14 +341,24 @@ int __syscall_renameat(int folder, intptr_t path, int other_folder, intptr_t oth
         return -EBADF;
     }
     int64_t size = look(name, &own), there = look(target, &old);
-    int problem = size == NONE ? -ENOENT : !own ? -EROFS : own->folder && !is_empty(name) ? -ENOTSUP
-                  : there == NONE ? can_make(target) : !old ? -EROFS : old->folder != own->folder ? -EEXIST : 0;
+    size_t length = strlen(name);
+    int inside = !strncmp(target, name, length) && target[length] == '/';
+    int problem = size == NONE ? -ENOENT : !own ? -EROFS : inside ? -EINVAL : there == NONE ? can_make(target) : !old ? -EROFS
+                  : old == own ? 0 : old->folder && !own->folder ? -EISDIR : !old->folder && own->folder ? -ENOTDIR
+                  : old->folder && !is_empty(target) ? -ENOTEMPTY : 0;
     if (!problem && old != own) {
         if (old) {
             forget(old);
         }
-        free(own->path);
-        own->path = strdup(target);
+        /* All that is in a folder goes with it. */
+        for (struct own *item = own_files; item; item = item->next) {
+            if (item->path && !strncmp(item->path, name, length) && (!item->path[length] || item->path[length] == '/')) {
+                char *path = malloc(strlen(target) + strlen(item->path) - length + 1);
+                strcat(strcpy(path, target), item->path + length);
+                free(item->path);
+                item->path = path;
+            }
+        }
     }
     free(name);
     free(target);

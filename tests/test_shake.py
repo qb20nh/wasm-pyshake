@@ -898,9 +898,9 @@ def test_shaking_again_reuses_what_it_worked_out(monkeypatch):
     read = []
     c_modules = {}
 
-    def noted(source, options):
+    def noted(source, *rest):
         read.append(source)
-        return simplify(source, options)
+        return simplify(source, *rest)
 
     monkeypatch.setattr("wasm_pyshake.shake.simplify", noted)
 
@@ -1080,6 +1080,9 @@ def test_expressions_are_compiled_also_if_functions_import_re():
     "from other import dataclass\n@dataclass\nclass A:\n    a: int = 1\ndef run(x): return A.mark, A().a",
     "import other\n@other.dataclass\nclass A:\n    a: int = 1\ndef run(x): return A.mark, A().a",
     "from other import overload\n@overload\ndef f(x): return x\ndef run(x): return f(x)",
+    "from other import namedtuple\nA = namedtuple('A', 'x')\ndef run(x): return A",
+    "def namedtuple(a, b): return a + b\nA = namedtuple('A', 'x')\ndef run(x): return A",
+    "from other import entry\n@entry(1)\ndef f(x): return x\ndef run(x): return f(x)",
     "from other import NamedTuple\nclass A(NamedTuple):\n    a: int = 1\ndef run(x): return A().hello(), A.a",
 ])
 def test_names_from_typing_and_dataclasses_can_be_of_others(source):
@@ -1092,6 +1095,8 @@ def test_names_from_typing_and_dataclasses_can_be_of_others(source):
             cls.mark = "mark"
             return cls
         def overload(f): return lambda x: (f(x), "overload")
+        def namedtuple(a, b): return b + a
+        def entry(a): return overload
     """)
 
 
@@ -1102,3 +1107,31 @@ def test_programs_can_read_the_list_of_public_names(read, more):
     module = "__all__ = ['first', 'second']\ndef first(): pass\ndef second(): pass"
     assert_same(f"{module}\n{more}\ndef run(x): return ','.join({read})", 1, names=module,
                 both="import names\n__all__ = ['third'] + names.__all__\ndef third(): pass")  # fmt: skip
+
+
+@pytest.mark.parametrize("source", [
+    "class Base:\n    def __init_subclass__(cls, total=True): cls.kind = total\nclass A(Base, total=False):\n    def hello(self): return 'hello'",
+    "from other import Base\nclass A(Base, total=False):\n    def hello(self): return 'hello'",
+    "import other\nclass A(other.Base, total=False):\n    def hello(self): return 'hello'",
+])
+def test_classes_with_total_need_not_be_typed_dictionaries(source):
+    assert_same(f"{source}\ndef run(x): return A().hello(), A.kind", 1, other="""
+        class Base:
+            def __init_subclass__(cls, total=True): cls.kind = total
+    """)
+
+
+def test_typed_dictionaries_are_found_through_other_modules():
+    result = assert_same("""
+        import pack.kinds as k
+        from pack import Near, Star
+        class A(k.Far, total=False): a: int
+        class B(Near): b: int
+        class C(Star, k.Far): c: int
+        def run(x): return A(a=x), B(b=x), C(c=x), [type(item()).__name__ for item in (A, B, C, Near)]
+    """, 1, **{
+        "pack": "from .kinds import Far as Near\nfrom . import more\nfrom .more import *\n",
+        "pack.more": "from .kinds import Far\nclass Star(Far, total=False): s: int\n",
+        "pack.kinds": "try: from typing_extensions import TypedDict\nexcept ImportError: from typing import TypedDict\nclass Far(TypedDict): f: int\n",
+    })  # fmt: skip
+    assert "typing" not in result.modules

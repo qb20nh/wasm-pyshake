@@ -15,8 +15,9 @@ import re._compiler
 import re._constants
 import re._parser
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
+from functools import cache, partial
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.Lambda)
@@ -153,7 +154,7 @@ class Settled:
                 case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
                     names = [(alias.asname or alias.name).split(".")[0] for alias in aliases]
                     for name, alias in zip(names, aliases, strict=True):
-                        before = f"{'.' * part.level}{part.module or ''}." if isinstance(part, ast.ImportFrom) else ""
+                        before = "." * part.level + (f"{part.module}." if part.module else "") if isinstance(part, ast.ImportFrom) else ""
                         self.origins[name].add(before + alias.name if alias.asname or before else name)
                 case ast.arg(arg=name):
                     names = [name]
@@ -193,11 +194,11 @@ class Settled:
 class Simplify(ast.NodeTransformer):
     """Drop type information and docstrings, and expand generated classes."""
 
-    def __init__(self, options: Options, typing: dict[str, str], settled: Settled):
+    def __init__(self, options: Options, typing: dict[str, str], settled: Settled, typed: Callable[[str], bool]):
         self.options = options
+        self.typed = typed
         self.settled = settled
         self.typing = typing
-        self.dictionaries: set[str] = set()  # typed dictionaries of this module
 
     def bases(self, node: ast.ClassDef) -> list[str]:
         plain = [base.value if isinstance(base, ast.Subscript) else base for base in node.bases]
@@ -220,18 +221,14 @@ class Simplify(ast.NodeTransformer):
         if any(self.settled.means(item, "overload", *TYPING_MODULES) for item in node.decorator_list):
             return None
         node.decorator_list = [
-            item for item in node.decorator_list if not is_entry_mark(item)
+            item for item in node.decorator_list if not self.settled.means(item, "entry", "wasm_pyshake", "wasm_pyshake.entry")
         ]
         return node
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node):
-        # Another class has no use for ``total``. And a typed dictionary can only have such bases.
-        others = {ast.unparse(base) for base in node.bases}
-        total = any(word.arg == "total" for word in node.keywords) and len(others) > 0
-        if total or (others and others <= self.dictionaries | {name for name, is_ in self.typing.items() if is_ == "TypedDict"}):
-            self.dictionaries.add(node.name)
+        if self.typed(node.name):
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
             expand_dataclass(node, self.options, self.settled)
@@ -246,7 +243,7 @@ class Simplify(ast.NodeTransformer):
 
     def visit_Assign(self, node):
         self.generic_visit(node)
-        return expand_namedtuple_call(node) or node
+        return expand_namedtuple_call(node, self.settled) or node
 
     def visit_AnnAssign(self, node):
         self.generic_visit(node)
@@ -287,13 +284,6 @@ class Simplify(ast.NodeTransformer):
         if isinstance(node.value, ast.Constant) and not self.options.docstrings:
             return None
         return node
-
-
-def is_entry_mark(decorator: ast.expr) -> bool:
-    return isinstance(decorator, ast.Call) and ast.unparse(decorator.func) in (
-        "entry",
-        "wasm_pyshake.entry",
-    )
 
 
 def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
@@ -511,11 +501,11 @@ def expand_named_tuple(node: ast.ClassDef, names: list[str]) -> None:
     node.body = [*place(defaults, node), *place(made, node), *own]
 
 
-def expand_namedtuple_call(node: ast.Assign) -> ast.ClassDef | None:
+def expand_namedtuple_call(node: ast.Assign, settled: Settled) -> ast.ClassDef | None:
     call = node.value
     if not (
         isinstance(call, ast.Call)
-        and last_name(call) == "namedtuple"
+        and settled.means(call, "namedtuple", "collections")
         and len(call.args) == 2
         and not call.keywords
         and len(node.targets) == 1
@@ -604,10 +594,79 @@ def compile_pattern(pattern: str | bytes) -> str:
     return f"{pattern!r}, {flags}, {code}, {parsed.state.groups - 1}, {names}, {tuple(index)}"
 
 
-def simplify(source: str, options: Options) -> ast.Module:
+@cache
+def classes_of(source: str) -> tuple[Settled, dict[str, list[str]]]:
+    """Where the names of a module come from, and the bases of its classes."""
+    tree = ast.parse(source)
+    return Settled(tree), {
+        # ``Generic[T]`` can be next to a typed dictionary, and ``Base[int]`` is one.
+        node.name: [
+            ast.unparse(base.value if isinstance(base, ast.Subscript) else base)
+            for base in node.bases
+            if not (isinstance(base, ast.Subscript) and last_name(base.value) == "Generic")
+        ]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+
+
+class TypedDictionaries:
+    """Finds the classes that are typed dictionaries, whose bases can be in other modules.
+
+    All of them become ``dict``, so a class with such a base must be known for what it is.
+    """
+
+    def __init__(self, sources: Mapping[str, str], packages: Set[str]):
+        self.sources = sources
+        self.packages = packages
+        self.known: dict[tuple[str, str], bool] = {}
+
+    def has(self, module: str, name: str) -> bool:
+        """Whether a module has one under this name, which can have dots."""
+        if module in TYPING_MODULES:
+            return name == "TypedDict"
+        key = (module, name)
+        if key not in self.known:
+            self.known[key] = False  # A name can depend on itself.
+            self.known[key] = module in self.sources and self._find(module, name)
+        return self.known[key]
+
+    def _find(self, module: str, name: str) -> bool:
+        settled, classes = classes_of(self.sources[module])
+        root, _, rest = name.partition(".")
+        origins = settled.origins.get(root)
+        if not origins:
+            # Such as ``module.*``, or ``.*`` for the package.
+            stars = [star[:-1] for star in settled.origins.get("*", ()) if star]
+            return any(self.has(self._absolute(module, star if star.strip(".") == "" else star[:-1]), name) for star in stars)
+        if origins == {None}:
+            bases = classes.get(name, [])
+            return settled.bound[name] == 1 and bool(bases) and all(self.has(module, base) for base in bases)
+        return all(origin and self._from(self._absolute(module, origin), rest) for origin in origins)
+
+    def _from(self, origin: str, rest: str) -> bool:
+        """The same for the full name that an import gives, and the names after it."""
+        owner, _, name = f"{origin}.{rest}".strip(".").rpartition(".")
+        # ``from package import module`` looks the same as an import of a name.
+        return self.has(owner, name)
+
+    def _absolute(self, module: str, name: str) -> str:
+        level = len(name) - len(name.lstrip("."))
+        if not level:
+            return name
+        parts = module.split(".")
+        parts = parts[: len(parts) - level + (module in self.packages)]
+        return ".".join([*parts, name[level:]] if name[level:] else parts)
+
+
+def simplify(source: str, options: Options, typed: Callable[[str], bool] | None = None) -> ast.Module:
+    """Args:
+        typed: whether a class of this module is a typed dictionary
+    """
     tree = ast.parse(source)
     settled = Settled(tree)
-    tree = Simplify(options, typing_names(tree, settled), settled).visit(tree)
+    typed = typed or partial(TypedDictionaries({"": source}, set()).has, "")
+    tree = Simplify(options, typing_names(tree, settled), settled, typed).visit(tree)
     if not options.docstrings and ast.get_docstring(tree, clean=False) is not None:
         tree.body = tree.body[1:]
     for node in ast.walk(tree):

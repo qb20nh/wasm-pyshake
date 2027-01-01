@@ -226,20 +226,24 @@ static PyObject *get_docstring(PyObject *self, void *unused) {
             return value; /* The copy stops as well, if anyone reads it. */
         }
     }
-    /* Such a copy belongs to another function. */
-    PyObject *owner = self, *wrapped;
-    while (PyFunction_Check(owner) && ((PyFunctionObject *)owner)->func_dict
-           && (wrapped = PyDict_GetItemString(((PyFunctionObject *)owner)->func_dict, "__wrapped__"))) {
-        owner = wrapped;
+    /* It can be a copy from a function inside, which is the last one that lost its own. */
+    PyObject *owner = self, *item = self;
+    for (int depth = 0; item && PyFunction_Check(item) && depth < 100; depth++) {
+        PyFunctionObject *function = (PyFunctionObject *)item;
+        if (ran) {
+            note_function("!", (PyCodeObject *)function->func_code);
+        }
+        if (is_left_out(function->func_doc)) {
+            owner = item;
+        }
+        item = function->func_dict ? PyDict_GetItemString(function->func_dict, "__wrapped__") : NULL;
     }
-    PyCodeObject *code = (PyCodeObject *)PyFunction_GetCode(PyFunction_Check(owner) ? owner : self);
-    PyObject *what = PyBytes_FromFormat("%s\t%s\t%d", PyUnicode_AsUTF8(code->co_filename),
-                                        PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
     if (!ran) {
+        PyCodeObject *code = (PyCodeObject *)((PyFunctionObject *)owner)->func_code;
+        PyObject *what = PyBytes_FromFormat("%s\t%s\t%d", PyUnicode_AsUTF8(code->co_filename),
+                                            PyUnicode_AsUTF8(code->co_name), code->co_firstlineno);
         pyshake_stop("docstring ", PyBytes_AS_STRING(what));
     }
-    note_function("!", code);
-    Py_DECREF(what);
     if (!lost) {
         return value;
     }

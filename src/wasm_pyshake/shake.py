@@ -26,6 +26,7 @@ from wasm_pyshake.simplify import (
     FUNCTIONS,
     SCOPES,
     Options,
+    TypedDictionaries,
     own_nodes,
     parse_statements,
     place,
@@ -176,6 +177,7 @@ class Modules(dict[str, Module]):
         super().__init__()
         self.sources = sources
         self.packages = packages
+        self.typed = TypedDictionaries(sources, packages)
         self.c_modules = c_modules
         self.options = options
         self.ran = ran
@@ -212,7 +214,7 @@ class Modules(dict[str, Module]):
         return dict(parts)
 
     def _make(self, name: str) -> Module:
-        tree = simplify(self.sources[name], self.options)
+        tree = simplify(self.sources[name], self.options, partial(self.typed.has, name))
         resolve_c_modules(tree, self.c_modules, self.sources)
         if not (self.ran is None and self.options.docstrings):
             settle_docstrings(tree, name, self.docs)

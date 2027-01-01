@@ -179,11 +179,20 @@ class SmallBuild:
             # With the names of the functions that were left out.
             self._shake(self.functions, named=True)
             outcomes = run(self.folder, (self.marking, "app.bin"), [self.inputs[i] for i in numbers]).outcomes
+            before = self._known
             self._learn(outcomes)
             numbers = [i for i, outcome in zip(numbers, outcomes, strict=True) if outcome.missing]
             if not numbers:
                 break
+            if self._known == before:
+                missing = next(outcome.missing for outcome in outcomes if outcome.missing)
+                raise SystemExit(f"The program still needs this after it was added: {missing}")
         self._shake(self.functions)
+
+    @property
+    def _known(self) -> int:
+        """How much is known to be needed."""
+        return sum(map(len, (self.functions, self.lines, self.docs, self.names, self.absent)))
 
     def _find_functions(self) -> None:
         """Note the Python functions that run, and the names that the program makes up."""
