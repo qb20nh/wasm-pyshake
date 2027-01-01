@@ -130,6 +130,7 @@ class Simplify(ast.NodeTransformer):
     def __init__(self, options: Options, typing: dict[str, str]):
         self.options = options
         self.typing = typing
+        self.dictionaries: set[str] = set()  # typed dictionaries of this module
 
     def bases(self, node: ast.ClassDef) -> list[str]:
         plain = [base.value if isinstance(base, ast.Subscript) else base for base in node.bases]
@@ -159,7 +160,11 @@ class Simplify(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node):
-        if self.bases(node) == ["TypedDict"]:
+        # Another class has no use for ``total``. And a typed dictionary can only have such bases.
+        others = {ast.unparse(base) for base in node.bases}
+        total = any(word.arg == "total" for word in node.keywords) and len(others) > 0
+        if total or (others and others <= self.dictionaries | {name for name, is_ in self.typing.items() if is_ == "TypedDict"}):
+            self.dictionaries.add(node.name)
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
             expand_dataclass(node, self.options)

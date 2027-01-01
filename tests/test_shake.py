@@ -891,3 +891,17 @@ def test_a_package_loads_its_c_modules_in_the_same_order():
 ])  # fmt: skip
 def test_classes_that_register_themselves_stay(source):
     assert_same(source, 1)
+
+
+def test_typed_dictionaries_made_from_others_become_dictionaries():
+    result = assert_same("""
+        from typing import TypedDict
+        from kinds import Far
+        class A(TypedDict): a: int
+        class B(TypedDict): b: int
+        class C(A, B): pass
+        class D(A, total=False): d: int
+        class E(Far, total=False): e: int
+        def run(x): return A(a=x), C(a=x, b=2), D(d=x), E(e=1), type(E())
+    """, 1, kinds="from typing import TypedDict\nclass Far(TypedDict): f: int\n")
+    assert "typing" not in result.modules
