@@ -18,7 +18,7 @@ from pathlib import Path
 
 from hypothesis import HealthCheck, find, settings
 from hypothesis import strategies as st
-from hypothesis.errors import NoSuchExample
+from hypothesis.errors import Flaky, NoSuchExample
 
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.inputs import decode, encode
@@ -270,10 +270,18 @@ def smallest(entry: Entry, fails: Callable[[dict], bool], kwargs: dict) -> dict:
     strategy = st.tuples(*entry.strategies.values()).map(
         lambda values: dict(zip(names, values, strict=True))
     )
+    failing = [kwargs]
+
+    def note(kwargs: dict) -> bool:
+        if failed := fails(kwargs):
+            failing.append(kwargs)
+        return failed
+
     try:
-        return find(strategy, fails, settings=options)
-    except NoSuchExample:
-        return kwargs
+        return find(strategy, note, settings=options)
+    except (NoSuchExample, Flaky):
+        # The time can run out in the middle: then nothing seems to fail any more.
+        return min(failing, key=lambda item: len(encode(item)))
 
 
 class Corpus:

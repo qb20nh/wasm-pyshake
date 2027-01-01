@@ -79,3 +79,15 @@ def test_corpus_round_trip(tmp_path):
         corpus.add(item)
     assert sorted(Corpus(tmp_path / "corpus").load(), key=str) == sorted(items, key=str)
     assert len(list((tmp_path / "corpus").iterdir())) == 2
+
+
+def test_the_simplest_failing_input_is_found_although_the_time_runs_out():
+    calls = []
+
+    def fails(kwargs):
+        calls.append(kwargs)
+        return len(calls) < 10 and kwargs["x"] >= 10
+
+    entry = Entry("app", "run", None, {"x": st.integers(0, 1000)})
+    found = smallest(entry, fails, {"x": 900})
+    assert 10 <= found["x"] <= 900
