@@ -905,3 +905,17 @@ def test_typed_dictionaries_made_from_others_become_dictionaries():
         def run(x): return A(a=x), C(a=x, b=2), D(d=x), E(e=1), type(E())
     """, 1, kinds="from typing import TypedDict\nclass Far(TypedDict): f: int\n")
     assert "typing" not in result.modules
+
+
+@pytest.mark.parametrize("settings", [
+    "from . import options as o\no.add('one', 1)\n",
+    "from .options import add, prefix\nwith prefix('a'):\n    add('two', 2)\n",
+    "from .options import table\ntable.update(three=3)\n",
+    "from .options import add\nfor name in 'xy': add(name, 4)\n",
+])
+def test_modules_that_set_something_while_they_load_stay(settings):
+    assert_same("import kit\nfrom kit.options import get\ndef run(x): return get()", 1, **{
+        "kit": "from .settings import unused\n", "kit.settings": f"{settings}def unused(): pass\n",
+        "kit.options": "import contextlib\ntable = {}\n@contextlib.contextmanager\ndef prefix(p): yield\n"
+        "def add(name, value): table[name] = value\ndef get(): return sorted(table.items())\n",
+    })  # fmt: skip

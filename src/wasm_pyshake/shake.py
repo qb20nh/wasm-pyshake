@@ -744,23 +744,27 @@ class Shaker:
         if isinstance(item, ast.ClassDef):
             keys |= self._registers_classes(item, module)
         for decorator in item.decorator_list:
-            function = decorator.func if isinstance(decorator, ast.Call) else decorator
-            owner, name = module, getattr(function, "id", None)
-            if isinstance(function, ast.Attribute):
-                target = self._module_of(function.value, module, {})
-                root = function.value
-                while isinstance(root, (ast.Attribute, ast.Call)):
-                    root = root.func if isinstance(root, ast.Call) else root.value
-                if target is None and isinstance(root, ast.Name):
-                    if found := self._definition(module, root.id):
-                        keys.add((found[0].name, found[1]))
-                    continue
-                owner, name = self.modules.get(target), function.attr
-            found = owner and name and self._definition(owner, name)
-            for definition in found[0].scope[found[1]] if found else []:
-                if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
-                    self.decorators |= {id(node) for node in ast.walk(definition)}
-                    keys |= places
+            keys |= self._registers_with(decorator.func if isinstance(decorator, ast.Call) else decorator, module)
+        return keys
+
+    def _registers_with(self, function: ast.expr, module: Module) -> set[str | tuple[str, str]]:
+        """The same for one function that is called while a module loads."""
+        owner, name = module, getattr(function, "id", None)
+        if isinstance(function, ast.Attribute):
+            target = self._module_of(function.value, module, {})
+            root = function.value
+            while isinstance(root, (ast.Attribute, ast.Call)):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if target is None and isinstance(root, ast.Name):
+                found = self._definition(module, root.id)
+                return {(found[0].name, found[1])} if found else set()
+            owner, name = self.modules.get(target), function.attr
+        keys: set[str | tuple[str, str]] = set()
+        found = owner and name and self._definition(owner, name)
+        for definition in found[0].scope[found[1]] if found else []:
+            if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
+                self.decorators |= {id(node) for node in ast.walk(definition)}
+                keys |= places
         return keys
 
     def _registers_classes(self, item: ast.ClassDef, module: Module) -> Set[str]:
@@ -797,6 +801,11 @@ class Shaker:
             module = self.modules[name]
             for item in module.decorated:
                 self.loads[name] |= self._registers(item, module)
+            # Such as ``options.add("width", 80)``, also in a loop.
+            effects = [item for item in module.always if not isinstance(item, (ast.Import, ast.ImportFrom))]
+            for node in own_nodes(effects):
+                if isinstance(node, ast.Call):
+                    self.loads[name] |= self._registers_with(node.func, module)
             for other, _ in self._own_imports(module):
                 self.loads[name] |= self._registers_when_loaded(other)
         return self.loads[name]
