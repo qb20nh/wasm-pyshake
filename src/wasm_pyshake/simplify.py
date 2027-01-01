@@ -17,7 +17,9 @@ import re._parser
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
-from functools import cache, partial
+from functools import cache, cached_property, partial
+from itertools import count
+from keyword import iskeyword
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.Lambda)
@@ -63,6 +65,14 @@ def place(items: list[ast.stmt], at: ast.stmt) -> list[ast.stmt]:
                 node.lineno = node.end_lineno = at.lineno
                 node.col_offset = node.end_col_offset = at.col_offset
     return items
+
+
+# Annotations in a class that do not make an ordinary field.
+SPECIAL = {"ClassVar", "InitVar", "KW_ONLY"}
+
+
+def has_special(text: str) -> bool:
+    return any(name in text for name in SPECIAL)
 
 
 def last_name(node: ast.expr) -> str:
@@ -135,13 +145,19 @@ class Settled:
     """Tells whether a name of a module always means the same."""
 
     def __init__(self, tree: ast.Module):
+        self.tree = tree
         self.bound: Counter[str] = Counter()
+        self.shared: set[str] = set()  # names of the module itself, which all of its code sees
+        self.nested: set[int] = set()  # classes and assignments inside functions
         # Where the names come from: what an import gives, or None for anything else.
         self.origins: defaultdict[str, set[str | None]] = defaultdict(set)
-        self._count(tree, False)
+        self._count(tree, False, False)
 
-    def _count(self, node: ast.AST, again: bool) -> None:
-        """``again``: whether this can run more than once in the same scope."""
+    def _count(self, node: ast.AST, again: bool, inside: bool) -> None:
+        """Args:
+            again: whether this can run more than once in the same scope
+            inside: whether this is in a function
+        """
         for part in ast.iter_child_nodes(node):
             names = []
             match part:
@@ -163,11 +179,15 @@ class Settled:
                 case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
                     names = [name]
             self.bound.update(names * (2 if again else 1))
+            if not inside or isinstance(part, ast.Global):
+                self.shared.update(names)
+            elif isinstance(part, (ast.ClassDef, ast.Assign)):
+                self.nested.add(id(part))
             if not isinstance(part, (ast.Import, ast.ImportFrom)):
                 for name in names:
                     self.origins[name].add(None)
             loops = isinstance(part, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))
-            self._count(part, loops or (again and not isinstance(part, SCOPES)))
+            self._count(part, loops or (again and not isinstance(part, SCOPES)), inside or isinstance(part, SCOPES))
 
     def means(self, node: ast.expr | str, name: str, *modules: str) -> bool:
         """Whether this certainly is what a module has under that name."""
@@ -176,6 +196,38 @@ class Settled:
         root, *rest = (node if isinstance(node, str) else ast.unparse(node)).split(".")
         found = {origin and ".".join([origin, *rest]) for origin in self.origins.get(root, ())}
         return bool(found) and found <= {f"{module}.{name}" for module in modules}
+
+    def has_own(self, names: set[str], at: ast.stmt) -> bool:
+        """Whether the code around a statement gives any of these built-in names to something else."""
+        return bool(names & (self.bound.keys() if id(at) in self.nested else self.shared))
+
+    @cached_property
+    def made_special(self) -> set[str]:
+        """Names for something made with a special annotation, such as ``Shared = ClassVar[int]``."""
+        found = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value and has_special(ast.unparse(node.value)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                found |= {part.id for target in targets for part in ast.walk(target) if isinstance(part, ast.Name)}
+        return found
+
+    def is_field(self, annotation: ast.expr) -> bool | None:
+        """Whether this annotates a field, and not a variable of the class. None if it is special or not certain."""
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value.strip(), mode="eval").body
+            except SyntaxError:
+                return None if has_special(annotation.value) else True
+        node = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            return None if has_special(ast.unparse(annotation)) else True
+        if self.means(node, "ClassVar", *TYPING_MODULES):
+            return False
+        root, *rest = ast.unparse(node).split(".")
+        origins = self.origins.get(root, {root})
+        if root in self.made_special or any(origin and ".".join([origin, *rest]).split(".")[-1] in SPECIAL for origin in origins):
+            return None
+        return True
 
     def factory(self, node: ast.expr, hidden: set[str]) -> bool:
         """Whether a method can evaluate this each time, as if that was done only once."""
@@ -232,7 +284,7 @@ class Simplify(ast.NodeTransformer):
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
             expand_dataclass(node, self.options, self.settled)
-            expand_named_tuple(node, self.bases(node))
+            expand_named_tuple(node, self.bases(node), self.settled)
         self.generic_visit(node)
         if not self.options.annotations:
             drop_type_bases(node, self.bases(node))
@@ -308,15 +360,15 @@ def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
             node.body += place(parse_statements(method), node)
 
 
-def class_fields(node: ast.ClassDef) -> list[tuple[str, ast.expr | None]] | None:
+def class_fields(node: ast.ClassDef, settled: Settled) -> list[tuple[str, ast.expr | None]] | None:
     """Names and defaults of annotated fields, or None if there is a special one."""
     fields = []
     for item in node.body:
         if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-            kind = ast.unparse(item.annotation)
-            if "InitVar" in kind or "KW_ONLY" in kind:
+            ordinary = settled.is_field(item.annotation)
+            if ordinary is None:
                 return None
-            if "ClassVar" not in kind:
+            if ordinary:
                 fields.append((item.target.id, item.value))
     return fields
 
@@ -339,7 +391,7 @@ def expand_dataclass(node: ast.ClassDef, options: Options, settled: Settled) -> 
     call = next((d for d in node.decorator_list if settled.means(d, "dataclass", "dataclasses")), None)
     if call is None:
         return
-    fields = class_fields(node)
+    fields = class_fields(node, settled)
     methods = None
     arguments = call.args + call.keywords if isinstance(call, ast.Call) else []
     frozen = [ast.unparse(item) for item in arguments] == ["frozen=True"]
@@ -365,6 +417,13 @@ def expand_dataclass(node: ast.ClassDef, options: Options, settled: Settled) -> 
 
 
 def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.stmt] | None:
+    names = {name for name, _ in fields}
+    # The constructor has these names, and the body of the class evaluates ``set``. And Python
+    # changes names with two underscores.
+    if names & {"self", "super", "object", "set"} or any(name.startswith("__") for name in names):
+        return None
+    if settled.has_own({"NotImplemented", "hash", "id", "object", "set", "super", "type"}, node):
+        return None
     parameters, assignments = ["self"], []
     # A method cannot see what the body of its class sets, and its parameters hide other names.
     hidden = {"self", "super"} | {
@@ -478,10 +537,19 @@ from _collections import _tuplegetter
     return parse_statements(source)
 
 
-def expand_named_tuple(node: ast.ClassDef, names: list[str]) -> None:
+def can_write_tuple(names: list[str], at: ast.stmt, settled: Settled) -> bool:
+    """Whether the methods work with these fields, and here. Python does not allow some names."""
+    used = {"TypeError", "classmethod", "dict", "len", "list", "map", "tuple", "zip"}
+    allowed = all(name.isidentifier() and not iskeyword(name) and not name.startswith("_") for name in names)
+    return allowed and len(set(names)) == len(names) and not used & set(names) and not settled.has_own(used, at)
+
+
+def expand_named_tuple(node: ast.ClassDef, names: list[str], settled: Settled) -> None:
     if "NamedTuple" not in names:
         return
-    fields = class_fields(node) if set(names) <= {"NamedTuple", "Generic"} else None
+    fields = class_fields(node, settled) if set(names) <= {"NamedTuple", "Generic"} else None
+    if fields and not can_write_tuple([name for name, _ in fields], node, settled):
+        fields = None
     if fields is None:  # ``typing`` does it when the program runs, and looks at these.
         for item in node.body:
             if isinstance(item, ast.AnnAssign):
@@ -517,7 +585,7 @@ def expand_namedtuple_call(node: ast.Assign, settled: Settled) -> ast.ClassDef |
     except ValueError:
         return None  # Not a plain list of names.
     names = names.replace(",", " ").split() if isinstance(names, str) else list(names)
-    if title != node.targets[0].id or not all(name.isidentifier() for name in names):
+    if title != node.targets[0].id or not can_write_tuple(names, node, settled):
         return None
     made = parse_statements(f"class {title}(tuple):\n    pass")[0]
     made.body = named_tuple_methods([(name, None) for name in names])
@@ -537,6 +605,12 @@ class CompilePatterns(ast.NodeTransformer):
 
     def __init__(self):
         self.patterns: list[ast.stmt] = []
+        self.taken: set[str] = set()  # all names in the module
+
+    def _new_name(self, start: str) -> str:
+        name = next(name for i in count() if (name := f"{start}_{i}") not in self.taken)
+        self.taken.add(name)
+        return name
 
     def visit_Call(self, node):
         self.generic_visit(node)
@@ -556,8 +630,8 @@ class CompilePatterns(ast.NodeTransformer):
             code = compile_pattern(pattern)
         except re.PatternError:
             return node
-        name = f"_pattern_{len(self.patterns)}"
-        self.patterns += parse_statements(f"{name} = _sre_compile({code})")
+        name = self._new_name("_pattern")
+        self.patterns += parse_statements(f"{name} = {self.maker}({code})")
         if method == "compile":
             return ast.copy_location(ast.Name(name, ast.Load()), node)
         attribute = ast.Attribute(ast.Name(name, ast.Load()), method, ast.Load())
@@ -565,11 +639,14 @@ class CompilePatterns(ast.NodeTransformer):
 
     def apply(self, tree: ast.Module) -> None:
         places = [i for i, item in enumerate(tree.body) if ast.unparse(item) == "import re"]
-        if not places or Settled(tree).origins["re"] != {"re"}:
+        settled = Settled(tree)
+        if not places or settled.origins["re"] != {"re"}:
             return  # ``re`` could be something else here.
+        self.taken = settled.bound.keys() | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        self.maker = self._new_name("_sre_compile")
         self.visit(tree)
         if self.patterns:
-            imports = parse_statements("from _sre import compile as _sre_compile")
+            imports = parse_statements(f"from _sre import compile as {self.maker}")
             tree.body[places[0] : places[0]] = imports + self.patterns
 
 

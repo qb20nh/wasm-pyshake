@@ -725,7 +725,9 @@ class Shaker:
             for items in list(module.scope.values()):
                 for item in items:
                     if isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and item.value:
-                        self._follow(self._changes([item.value], module), item, module)
+                        keys = self._changes([item.value], module)
+                        if keys and not self._describes_inputs(item.value, module):
+                            self._follow(keys, item, module)
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -803,6 +805,26 @@ class Shaker:
                 self.decorators |= {id(node) for node in ast.walk(definition)}
                 keys |= places
         return keys
+
+    def _describes_inputs(self, node: ast.AST, module: Module, seen: Set[tuple[str, str]] = frozenset()) -> bool:
+        """Whether some code, or a function that it uses, is about strategies. Only the build needs it."""
+        # Other modules can have them, whose functions this one uses.
+        here = "hypothesis" in self.modules.sources.get(module.name, "")
+        for name in {part.id for part in ast.walk(node) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load)}:
+            if (module.name, name) in seen:
+                continue
+            seen = seen | {(module.name, name)}
+            for item in module.scope.get(name, []):
+                if isinstance(item, (ast.Import, ast.ImportFrom)):
+                    if describes_inputs(item):
+                        return True
+                    found = self._definition(module, name) if isinstance(item, ast.ImportFrom) else None
+                    if found and "hypothesis" in self.modules.sources.get(found[0].name, ""):
+                        if any(self._describes_inputs(other, found[0], seen) for other in found[0].scope[found[1]]):
+                            return True
+                elif here and self._describes_inputs(item, module, seen):
+                    return True
+        return False
 
     def _changes(self, code: list, module: Module, seen: Set[int] = frozenset()) -> set[str | tuple[str, str]]:
         """What the calls in some code can change, in the same form: objects that they get or

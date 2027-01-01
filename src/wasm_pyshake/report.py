@@ -26,8 +26,12 @@ def write_report(
         for name in [*FIRST, *FALLBACK]
         if (folder / name).exists()
     }
+    if (folder / "files.json").exists():  # It names the data files that are loaded before the first call.
+        for path in json.loads((folder / "files.json").read_text())["first"]:
+            sizes[f"files{path}"] = len(gzip.compress((folder / f"files{path}").read_bytes(), 9))
+    files = [size for name, size in sizes.items() if name.startswith("files/")]
     later = [*FALLBACK, *(["runtime.mjs"] if exact else [])]
-    first = sum(sizes.get(name, 0) for name in FIRST if name not in later)
+    first = sum(sizes.get(name, 0) for name in FIRST if name not in later) + sum(files)
     fallback = sum(sizes.get(name, 0) for name in later)
     data = {
         "sizes": sizes,
@@ -43,7 +47,9 @@ def write_report(
     (folder / "report.json").write_text(json.dumps(data, indent=2) + "\n")
 
     lines = ["Sizes, compressed with gzip:"]
-    lines += [f"  {name:14}{size:>12,}" for name, size in sizes.items()]
+    lines += [f"  {name:14}{size:>12,}" for name, size in sizes.items() if not name.startswith("files/")]
+    if files:
+        lines += [f"  {f'{len(files)} data file' + 's' * (len(files) > 1):14}{sum(files):>12,}"]
     lines += [f"  {'First download':14}{first:>12,}"]
     if fallback:
         lines += [f"  {'If more needed':14}{fallback:>12,}"]

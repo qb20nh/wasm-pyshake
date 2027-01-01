@@ -129,6 +129,13 @@ def own():
         def names(): return sorted(str(path.relative_to(folder)) for path in pathlib.Path(folder).rglob("*"))
         found.append([rename("empty", "full"), rename("empty", "file"), rename("file", "empty"), rename("full", "full/in/c"), rename("full", "full"), names()])
         found.append([rename("empty", "other"), rename("full", "other"), names(), open(f"{folder}/other/in/b").read()])
+    with tempfile.TemporaryDirectory() as folder:
+        longest, long = "a" * 255, "가" * 86
+        for make in (os.mkdir, lambda path: open(path, "w").close()):
+            found.append([attempt(lambda: make(f"{folder}/{name}")) for name in (longest, long)] + [os.listdir(folder) == [longest]])
+            (os.rmdir if make is os.mkdir else os.unlink)(f"{folder}/{longest}")
+        open(f"{folder}/a", "w").close()
+        found.append([attempt(lambda: os.rename(f"{folder}/a", f"{folder}/{long}")), os.path.exists(f"{folder}/{long}"), attempt(lambda: open(f"{folder}/{long}")), os.listdir(folder)])
     before = os.path.exists("/tmp/stays")
     open("/tmp/stays", "w").close()
     return [*found, before, os.path.exists("/tmp/stays")]
@@ -147,7 +154,8 @@ def run(x): return repr([nothing(), own()])
                        [b"a", b"b", 2, b"a", b"f", 20],
                        ["OSError", "NotADirectoryError", "IsADirectoryError", "OSError", "None",
                         ["empty", "file", "full", "full/a", "full/in", "full/in/b", "other"]],
-                       ["None", "None", ["file", "other", "other/a", "other/in", "other/in/b"], "full/in/b"], False, True]  # fmt: skip
+                       ["None", "None", ["file", "other", "other/a", "other/in", "other/in/b"], "full/in/b"],
+                       ["None", "OSError", True], ["None", "OSError", True], ["OSError", False, "OSError", ["a"]], False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):

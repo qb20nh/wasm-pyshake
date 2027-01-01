@@ -7,6 +7,7 @@
 #include <emscripten/console.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -77,7 +78,21 @@ static int64_t look(const char *name, struct own **own) {
     return strcmp(name, "/tmp") ? file_size(name) : FOLDER;
 }
 
+/* Why there is no such file. A name has to fit into ``struct dirent``. */
+static int no_file(const char *name) {
+    for (const char *part = name; *part; part += strcspn(part, "/")) {
+        part += *part == '/';
+        if (strcspn(part, "/") > NAME_MAX) {
+            return -ENAMETOOLONG;
+        }
+    }
+    return strlen(name) >= PATH_MAX ? -ENAMETOOLONG : -ENOENT;
+}
+
 static int can_make(const char *name) {
+    if (no_file(name) == -ENAMETOOLONG) {
+        return -ENAMETOOLONG;
+    }
     struct own *own;
     char *folder = strdup(name);
     *strrchr(folder, '/') = 0;
@@ -119,7 +134,7 @@ static int describe(const char *path, struct stat *result) {
     struct own *own;
     char *name = plain(path);
     int64_t size = look(name, &own);
-    int done = size == NONE ? -ENOENT : describe_as(name, size, own || !strcmp(name, "/tmp"), result);
+    int done = size == NONE ? no_file(name) : describe_as(name, size, own || !strcmp(name, "/tmp"), result);
     free(name);
     return done;
 }
@@ -185,7 +200,7 @@ static int open_plain(char *name, int flags) {
     int writes = (flags & O_ACCMODE) != O_RDONLY;
     if (size == NONE) {
         if (!(flags & O_CREAT)) {
-            return -ENOENT;
+            return no_file(name);
         }
         int problem = can_make(name);
         if (problem) {
@@ -241,7 +256,8 @@ static int name_in(struct open_file *folder, int place, char *target, int size) 
     for (struct own *item = own_files; item; item = item->next) {
         if (item->path && !strncmp(item->path, folder->path, start) && item->path[start] == '/'
             && !strchr(item->path + start + 1, '/') && known++ == place) {
-            strncpy(target, item->path + start + 1, size);
+            strncpy(target, item->path + start + 1, size); /* can_make checked that it fits */
+            target[size - 1] = 0;
             return strlen(target);
         }
     }
@@ -318,7 +334,7 @@ static int remove_path(char *name, int folder) {
         return -EBADF;
     }
     int64_t size = look(name, &own);
-    int problem = size == NONE ? -ENOENT : !own ? -EROFS : folder && !own->folder ? -ENOTDIR
+    int problem = size == NONE ? no_file(name) : !own ? -EROFS : folder && !own->folder ? -ENOTDIR
                   : !folder && own->folder ? -EISDIR : folder && !is_empty(name) ? -ENOTEMPTY : 0;
     if (!problem) {
         forget(own);
@@ -343,7 +359,7 @@ int __syscall_renameat(int folder, intptr_t path, int other_folder, intptr_t oth
     int64_t size = look(name, &own), there = look(target, &old);
     size_t length = strlen(name);
     int inside = !strncmp(target, name, length) && target[length] == '/';
-    int problem = size == NONE ? -ENOENT : !own ? -EROFS : inside ? -EINVAL : there == NONE ? can_make(target) : !old ? -EROFS
+    int problem = size == NONE ? no_file(name) : !own ? -EROFS : inside ? -EINVAL : there == NONE ? can_make(target) : !old ? -EROFS
                   : old == own ? 0 : old->folder && !own->folder ? -EISDIR : !old->folder && own->folder ? -ENOTDIR
                   : old->folder && !is_empty(target) ? -ENOTEMPTY : 0;
     if (!problem && old != own) {
@@ -397,8 +413,9 @@ int __syscall_truncate64(intptr_t path, off_t size) {
     struct own *own;
     char *name = plain((char *)path);
     int64_t now = look(name, &own);
+    int problem = now == NONE ? no_file(name) : now == FOLDER ? -EISDIR : !own ? -EROFS : resize(own, size);
     free(name);
-    return now == NONE ? -ENOENT : now == FOLDER ? -EISDIR : !own ? -EROFS : resize(own, size);
+    return problem;
 }
 
 /* Rights mean nothing here. */

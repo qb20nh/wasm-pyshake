@@ -1071,7 +1071,7 @@ def test_expressions_are_compiled_also_if_functions_import_re():
             return re.sub("b", "c", "ab")
         def run(x): return re.sub("a", "b", "a"), other()
     """, 1)
-    assert text(result).count("_sre_compile(") == 2
+    assert text(result).count("_sre_compile_0(") == 2
 
 
 @pytest.mark.parametrize("source", [
@@ -1135,3 +1135,93 @@ def test_typed_dictionaries_are_found_through_other_modules():
         "pack.kinds": "try: from typing_extensions import TypedDict\nexcept ImportError: from typing import TypedDict\nclass Far(TypedDict): f: int\n",
     })  # fmt: skip
     assert "typing" not in result.modules
+
+
+@pytest.mark.parametrize("source", [
+    "_pattern_0 = 'hello'\ndef run(x): return _pattern_0 + str(bool(re.match('a', 'a')))",
+    "def run(x, _pattern_0='hello'): return _pattern_0 + str(bool(re.match('a', 'a')))",
+    "_sre_compile = 'hello'\ndef run(x): return _sre_compile + str(bool(re.match('a', 'a')))",
+    "def run(x):\n    global _pattern_0\n    _pattern_0 = 1\n    return str(re.sub('a', 'b', 'a')), _pattern_0",
+])
+def test_compiled_expressions_get_names_that_nothing_has(source):
+    result = assert_same(f"import re\n{source}", 1)
+    assert "re" not in result.modules
+
+
+@pytest.mark.parametrize("before, annotation", [
+    ("from typing import ClassVar as CV", "CV[int]"), ("import typing as t", "t.ClassVar[int]"), ("import typing as t", "t.ClassVar"),
+    ("from typing import ClassVar", "'ClassVar[int]'"), ("from typing import ClassVar as CV", "'CV[int]'"),
+    ("class ClassVariable: pass", "ClassVariable"), ("class ClassVar: pass", "ClassVar"),
+    ("from typing import ClassVar\nCV = ClassVar[int]", "CV"), ("from dataclasses import InitVar as IV", "IV[int]"),
+    ("from dataclasses import KW_ONLY as K", "K"), ("from typing import Optional", "Optional['ClassVar']"), ("", "'not a type'"),
+])
+def test_variables_of_a_dataclass_are_told_from_its_fields(before, annotation):
+    assert_same(f"""
+from dataclasses import dataclass
+{before}
+@dataclass
+class A:
+    other: int = 2
+    value: {annotation} = 1
+def run(x):
+    try: return A(1, 2), A.value
+    except TypeError as error: return A(), A.value, "error"
+""", 1)
+
+
+@pytest.mark.parametrize("name", ["self", "super", "object", "set", "id", "type", "other", "value", "hash", "_running", "__private"])
+@pytest.mark.parametrize("frozen", ["", "(frozen=True)"])
+def test_fields_of_a_dataclass_can_have_any_name(name, frozen):
+    assert_same(f"""
+        from dataclasses import dataclass, field
+        @dataclass{frozen}
+        class A:
+            {name}: int = 1
+            last: list = field(default_factory=list)
+        def run(x): return A(), A(2), A() == A(1), A(3) == A(4), str(A(5))
+    """, 1)
+
+
+@pytest.mark.parametrize("name", ["id", "set", "super", "object", "tuple", "map", "len", "classmethod", "zip"])
+def test_programs_can_replace_what_written_out_classes_use(name):
+    assert_same(f"""
+        from collections import namedtuple
+        from dataclasses import dataclass
+        from typing import NamedTuple
+        def {name}(*values): return 5
+        @dataclass(frozen=True)
+        class A:
+            a: int = 1
+        class B(NamedTuple):
+            a: int = 1
+        C = namedtuple("C", "a b")
+        def run(x): return A(), B(), C(1, 2), B()._replace(a=3), C(1, 2)._asdict(), C._make([1, 2]), {name}()
+    """, 1)
+
+
+@pytest.mark.parametrize("names", ["'a a'", "'_a'", "'class'", "'None'", "'a tuple'", "'self cls _cls'"])
+def test_names_that_a_named_tuple_cannot_have_are_errors(names):
+    assert_same(f"""
+        from collections import namedtuple
+        def run(x):
+            A = namedtuple("A", {names})
+            return A(*range(len(A._fields)))
+    """, 1)
+
+
+def test_strategies_go_although_they_get_what_the_program_uses():
+    result = shaken("""
+        from hypothesis import strategies as st
+        from kinds import rows
+        import wasm_pyshake
+        NAMES = ["a", "b"]
+        def pick(items): return st.sampled_from(items)
+        NAME = st.sampled_from(NAMES)
+        OTHER = pick(NAMES)
+        ROWS = rows(NAMES)
+        KEPT = NAMES.append("c")
+        @wasm_pyshake.entry(name=NAME, other=OTHER, rows=ROWS)
+        def run(name): return NAMES
+    """, kinds="import hypothesis.strategies as s\ndef rows(items): return s.lists(s.sampled_from(items))\n")
+    assert result.modules.keys() & {"kinds", "hypothesis"} == set() and not {"hypothesis", "wasm_pyshake"} & result.c_modules
+    assert "KEPT" in text(result)

@@ -1,4 +1,5 @@
 import json
+import random
 
 from wasm_pyshake.audit import Audit
 from wasm_pyshake.build import Result
@@ -39,3 +40,22 @@ def test_report_tells_what_to_do_about_many_failures(tmp_path):
         result = Result(rounds=2, trials=100, failures=failures)
         text = write_report(tmp_path, result, reflection=[], absent=set(), modules=3, audit=AUDIT)
         assert ("without --exact" in text) == advice
+
+
+def test_report_counts_files_that_are_loaded_at_once(tmp_path):
+    files(tmp_path)
+    before = json.loads(write(tmp_path))["first_download"]
+    (tmp_path / "files" / "lib" / "a").mkdir(parents=True)
+    for name in ("first.ttf", "later.ttf"):
+        (tmp_path / "files" / "lib" / "a" / name).write_bytes(random.Random(1).randbytes(50_000))
+    sizes = {"/lib/a/first.ttf": 50_000, "/lib/a/later.ttf": 50_000}
+    (tmp_path / "files.json").write_text(json.dumps({"sizes": sizes, "first": ["/lib/a/first.ttf"]}))
+    data = json.loads(write(tmp_path))
+    assert data["sizes"]["files/lib/a/first.ttf"] > 50_000 and "files/lib/a/later.ttf" not in data["sizes"]
+    assert data["first_download"] == before + data["sizes"]["files.json"] + data["sizes"]["files/lib/a/first.ttf"]
+    assert "1 data file" in (tmp_path / "report.txt").read_text()
+
+
+def write(folder):
+    write_report(folder, Result(rounds=1, complete=1, inputs=1), reflection=[], absent=set(), modules=3, audit=AUDIT)
+    return (folder / "report.json").read_text()
