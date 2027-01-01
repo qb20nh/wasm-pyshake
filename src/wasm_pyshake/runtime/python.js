@@ -110,9 +110,9 @@ export async function loadPython(base, { full = true } = {}) {
   const load = (wasm, app) => async () => {
     const [module, code] = await Promise.all([
       WebAssembly.compileStreaming(get(wasm)),
-      get(app).then((response) => response.arrayBuffer()),
+      app && get(app).then((response) => response.arrayBuffer()),
     ]);
-    return { wasm: module, app: new Uint8Array(code) };
+    return { wasm: module, app: app && new Uint8Array(code) };
   };
   const { default: createModule } = await import(url("runtime.mjs"));
   return createPython({

@@ -51,13 +51,13 @@ def memory(wasm: bytes) -> bytes:
     return bytes(next((read_memory(body) for number, body in sections(wasm) if number == DATA), b""))
 
 
-def _measure(folder: Path, name: str, app: str, inputs: list[dict], **what: bool) -> Measured:
+def _measure(folder: Path, name: str, app: str | None, inputs: list[dict], **what: bool) -> Measured:
     found = run(folder, (name, app), inputs, **what)
     (folder / name).unlink()
     return found
 
 
-def marks(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, Measured]:
+def marks(folder: Path, wasm: str, app: str | None, inputs: list[dict]) -> tuple[bytes, Measured]:
     """For each block, whether a call ran it."""
     name = f"marking-{wasm}"
     blocks.instrument(folder / wasm, folder / name)
@@ -65,7 +65,7 @@ def marks(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes,
     return bytes(call != NEVER for call in found.first), found
 
 
-def notes(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes, bytes, Measured]:
+def notes(folder: Path, wasm: str, app: str | None, inputs: list[dict]) -> tuple[bytes, bytes, Measured]:
     """For each byte of data, what the calls did with it, see runtime/node.js. And for each
     instruction that writes memory, whether it replaced data that nobody had read."""
     name = f"tracing-{wasm}"
@@ -76,7 +76,7 @@ def notes(folder: Path, wasm: str, app: str, inputs: list[dict]) -> tuple[bytes,
     return found.used[:end], found.used[pages * PAGE :], found
 
 
-def audit(folder: Path, wasm: str, app: str, inputs: list[dict]) -> Audit:
+def audit(folder: Path, wasm: str, app: str | None, inputs: list[dict]) -> Audit:
     filled = blocks.filled(folder / wasm)
     ran, found = marks(folder, wasm, app, inputs)
     used, _, _ = notes(folder, wasm, app, inputs)

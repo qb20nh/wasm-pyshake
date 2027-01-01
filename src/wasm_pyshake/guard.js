@@ -1,10 +1,14 @@
 // Makes a file that has only the data that a program read, and that notices when
 // the program reads anything else.
 //
-//   node guard.js reserve <in> <out> <break>
+//   node guard.js freeze <in> <out> <break> <memory>
 //   node guard.js guard <in> <out> <used>
 //
-// First, ``reserve`` makes room for a shadow: a byte for each byte of data, which is
+// First, ``freeze`` puts the memory that the program has after it started into the file.
+// All calls begin from there, so what only the start needed is not used any more: its
+// code, the Python code in app.bin, and all objects that no call looks at.
+//
+// Then it makes room for a shadow: a byte for each byte of data, which is
 // not zero if that one is missing. ``break`` is the address of the variable with the
 // first address that the program has not used, which this moves up. All measurements
 // must be done after that: other addresses can make a program take other paths.
@@ -24,7 +28,7 @@
 // and to open files, of which there are none.
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { addFunctions, countFunctions, leb, LOADS, mapInstructions, mapSections, Reader, signed } from "./blocks.js";
+import { addFunctions, countBodies, countFunctions, findFunction, leb, LOADS, mapInstructions, mapSections, Reader, replaceBody, signed } from "./blocks.js";
 import { isCopy, isFill, STORES } from "./trace.js";
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c;
@@ -57,13 +61,15 @@ export function readData(wasm) {
 }
 
 /** Ranges as numbers: how far to go on, and how long the range is. */
-const ranges = (length, inside) => {
+const ranges = (length, inside, wanted = () => true) => {
   const result = [];
   let last = 0;
   for (let i = 0; i < length; i++) {
     if (!inside(i)) continue;
     const start = i;
-    while (i < length && inside(i)) i++;
+    let needed = false;
+    for (; i < length && inside(i); i++) needed ||= wanted(i);
+    if (!needed) continue;
     result.push(start - last, i - start);
     last = i;
   }
@@ -82,6 +88,40 @@ const custom = (name, value) => {
 };
 const isRoom = (id, body) => id === 0 && body.subarray(1, 1 + body[0]).toString() === ROOM;
 
+const STARTED = "pyshake.started";
+/** So many pieces of data can be in one file. */
+const MOST = 100_000;
+
+const inFewPieces = (memory) => {
+  let data, gap = 4;
+  do data = writeData(memory, (gap *= 2));
+  while (data.count >= MOST);
+  return data;
+};
+
+/** The section for memory, with another size to start with. */
+const withPages = (body, change) => {
+  const reader = new Reader(body);
+  const [count, flags, least] = [reader.unsigned(), body[reader.position++], reader.unsigned()];
+  if (count !== 1) throw new Error("Expected one memory");
+  return Buffer.concat([Buffer.of(1, flags), leb(change(least)), body.subarray(reader.position)]);
+};
+
+/** The file with this memory, and without the code that sets memory up. */
+export function freeze(wasm, memory) {
+  const start = findFunction(wasm, "__wasm_call_ctors");
+  const data = inFewPieces(memory);
+  const imported = countFunctions(wasm) - countBodies(wasm);
+  const frozen = mapSections(wasm, (id, body) => {
+    if (id === 5) return withPages(body, (least) => Math.max(least, Math.ceil(memory.length / PAGE)));
+    // Notes of the linker. They would be wrong now.
+    if (id === 0 && /^(linking|reloc\.|\.debug)/.test(body.subarray(1, 1 + body[0]))) return null;
+    if (id === 10) return replaceBody(body, start - imported, Buffer.of(0, 0x0b));
+    return id === 11 ? data.body : id === 12 ? leb(data.count) : body;
+  });
+  return Buffer.concat([frozen, custom(STARTED, {})]);
+}
+
 /** Move what the program uses while it runs up, to make room for a shadow of its data. */
 export function reserve(wasm, breakAt) {
   const memory = readData(wasm);
@@ -91,24 +131,12 @@ export function reserve(wasm, breakAt) {
   if (first % 8 || first < memory.length) throw new Error("The program does not start where it should");
   // Whole pages, so that all addresses change as little as possible.
   const pages = Math.ceil((size + EDGE) / PAGE);
-  const word = Buffer.alloc(4);
-  word.writeUInt32LE(first + pages * PAGE);
-  let changed = 0;
+  new DataView(memory.buffer).setUint32(breakAt, first + pages * PAGE, true);
+  const data = inFewPieces(memory);
   const result = mapSections(wasm, (id, body) => {
-    if (id === 5) {
-      const reader = new Reader(body);
-      const [count, flags, least] = [reader.unsigned(), body[reader.position++], reader.unsigned()];
-      if (count !== 1) throw new Error("Expected one memory");
-      return Buffer.concat([Buffer.of(1, flags), leb(least + pages), body.subarray(reader.position)]);
-    }
-    if (id !== 11) return body;
-    const copy = Buffer.from(body);
-    eachPiece(copy, (address, data) => {
-      if (address <= breakAt && breakAt + 4 <= address + data.length) changed += word.copy(data, breakAt - address);
-    });
-    return copy;
+    if (id === 5) return withPages(body, (least) => least + pages);
+    return id === 11 ? data.body : id === 12 ? leb(data.count) : body;
   });
-  if (changed !== 4) throw new Error("The program does not say where its memory starts");
   return Buffer.concat([result, custom(ROOM, { start, size, first })]);
 }
 
@@ -132,7 +160,8 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   const alsoKey = ranges(memory.length, (i) => used[i] === READ && memory[i] === key);
   // There are notes about the stack too, which is before the data.
   const written = (i) => used[i] === WRITTEN_AT_START || (used[i] === WRITTEN && !memory[i]);
-  const zero = ranges(memory.length, (i) => i >= start && written(i));
+  // Any byte that is zero can be in these too, which joins many short ranges.
+  const zero = ranges(memory.length, (i) => i >= start && (written(i) || (!memory[i] && used[i] !== READ)), written);
 
   const functions = countFunctions(wasm);
   const added = [];
@@ -225,14 +254,15 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   ]);
 }
 
-/** A data section for this memory, without its zeros. */
-export function writeData(memory) {
+/** A data section for this memory, without so many zeros in a row, or more. */
+export function writeData(memory, gap = 1) {
   const parts = [];
   let count = 0;
   for (let i = 0; i < memory.length; i++) {
     if (!memory[i]) continue;
     const start = i;
-    while (i < memory.length && memory[i]) i++;
+    for (let zeros = 0; i < memory.length && zeros < gap; i++) zeros = memory[i] ? 0 : zeros + 1;
+    while (!memory[i - 1]) i--;
     parts.push(Buffer.from([0, 0x41, ...signed(start), 0x0b, ...leb(i - start)]), memory.subarray(start, i));
     count++;
   }
@@ -240,7 +270,7 @@ export function writeData(memory) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [mode, input, output, last] = process.argv.slice(2);
+  const [mode, input, output, last, memory] = process.argv.slice(2);
   const wasm = readFileSync(input);
-  writeFileSync(output, mode === "reserve" ? reserve(wasm, Number(last)) : guard(wasm, readFileSync(last)));
+  writeFileSync(output, mode === "freeze" ? reserve(freeze(wasm, readFileSync(memory)), Number(last)) : guard(wasm, readFileSync(last)));
 }

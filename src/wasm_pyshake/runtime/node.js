@@ -14,6 +14,7 @@
 //   functions  gets the Python functions that ran
 //   files      a file with the real place and the size of each file that the program can read
 //   opened     gets the ones that it opened
+//   memory     gets the memory that the program has after it started
 //   python     a Python with Pillow, if the browser is to encode images. That does it here.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -25,12 +26,12 @@ import { webpSession } from "./webp.js";
 
 const NEVER = 0xffffffff;
 const settings = JSON.parse(readFileSync(process.argv[2]));
-const { folder, small, full, inputs, outputs, cover, used, functions, python, files, opened } = settings;
+const { folder, small, full, inputs, outputs, cover, used, functions, python, files, opened, memory } = settings;
 const { default: createModule } = await import(pathToFileURL(join(resolve(folder), "runtime.mjs")));
 const starter = ([wasm, app]) => {
   let files;
   return (session) => {
-    files ??= [new WebAssembly.Module(readFileSync(join(folder, wasm))), readFileSync(join(folder, app))];
+    files ??= [new WebAssembly.Module(readFileSync(join(folder, wasm))), app && readFileSync(join(folder, app))];
     return startInstance(createModule, ...files, Boolean(functions), session);
   };
 };
@@ -171,6 +172,19 @@ const call = async (data) => {
   return line;
 };
 
+if (memory) {
+  for (const session = await combine([store?.()]); !instance; ) {
+    try {
+      instance = await start(session);
+    } catch (error) {
+      if (!(error instanceof Waiting)) throw error;
+      await error.promise;
+    }
+  }
+  const { saved } = instance;
+  saved.fill(0, 0, settings.stack); // Nothing on the stack is in use now.
+  writeFileSync(memory, saved);
+}
 const data = readFileSync(inputs);
 const lines = [];
 for (let position = 0; position < data.length; ) {

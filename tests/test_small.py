@@ -8,6 +8,7 @@ import pytest
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.small import FULL, SMALL, SmallBuild
 from wasm_pyshake.verify import expected, run
+from wasm_pyshake.wasm import function_names
 from wasm_pyshake.whole import build_whole
 
 pytestmark = pytest.mark.slow
@@ -255,6 +256,14 @@ def test_an_exact_build_has_no_unused_code_and_data(exact):
     found = exact.audit()
     assert (found.unused_blocks, found.unused_data, found.missing, found.unused_table, found.stops) == (0,) * 5
     assert found.blocks > 1000 and found.data > 1000
+
+
+def test_an_exact_build_has_nothing_that_only_the_start_needs(exact):
+    names = {name for name in function_names((exact.folder / "started.wasm").read_bytes()).values()}
+    assert "Py_InitializeFromConfig" in names  # That is the complete program, which already runs.
+    assert exact.finished == ("runtime.wasm", None)
+    small = (exact.folder / "runtime.wasm").stat().st_size
+    assert small < (exact.folder / "app.bin").stat().st_size * 3
 
 
 def test_an_exact_build_gives_right_results_for_measured_inputs(exact):

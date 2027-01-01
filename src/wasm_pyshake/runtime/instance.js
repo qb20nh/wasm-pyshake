@@ -63,7 +63,7 @@ export class MissingCode extends Error {
 /**
  * @param createModule the default export of runtime.mjs
  * @param wasm a WebAssembly.Module
- * @param app bytes of the Python code
+ * @param app bytes of the Python code, unless the build already has it running
  * @param record whether to note which Python functions run
  * @param startServices what the browser does while the program starts, see ``call``
  */
@@ -138,8 +138,9 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   const missing = module._missing_name();
   if (record) module._record_functions();
   session.begin(() => module.HEAPU8.buffer);
-  // Python reads its code from here for as long as it runs.
-  if (guard(() => module._start_python(place(app))) === ERROR) {
+  // Python reads its code from here for as long as it runs. A frozen build already has it running.
+  const started = WebAssembly.Module.customSections(wasm, "pyshake.started").length;
+  if (!started && guard(() => module._start_python(place(app))) === ERROR) {
     const error = lines.length ? new Error(lines.join("\n")) : failure();
     if (record) error.ran = functionsRan();
     throw error;
@@ -160,6 +161,8 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   return {
     exports,
     reset,
+    /** The memory from which every call starts. */
+    saved,
     /**
      * @param services what the browser does for this call and its repetitions
      * @returns {{text: boolean, bytes: Uint8Array}}

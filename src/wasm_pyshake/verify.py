@@ -85,22 +85,24 @@ class Measured:
 
 def run(
     folder: Path,
-    small: tuple[str, str],
+    small: tuple[str, str | None],
     inputs: list[dict],
     full: tuple[str, str] | None = None,
     cover: bool = False,
     functions: bool = False,
     used: bool = False,
     jobs: int | None = None,
+    **more: str | int,
 ) -> Measured:
     """Make these calls in a WebAssembly build.
 
     Args:
-        small: the names of its wasm file and its Python code
+        small: the names of its wasm file and its Python code, unless that already runs
         full: the same for the build to turn to when code is missing
         cover: whether the wasm file marks its blocks
         used: whether the wasm file notes the use of its data
         functions: whether to note the Python functions and lines that run
+        more: other settings of node.js
     """
     jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
     # Some calls take much longer than others, so nobody gets too many at once.
@@ -115,7 +117,7 @@ def run(
             )
             chosen = {"opened": False, "used": used, "cover": cover, "functions": functions, "inputs": True, "outputs": True}
             config = {name: path for name, path in paths.items() if chosen[name]}
-            config |= {"folder": str(folder), "small": small, "full": full}
+            config |= {"folder": str(folder), "small": small, "full": full, **more}
             if (folder / "names.json").exists():
                 config["names"] = "names.json"
             if (folder / "known-files.json").exists():

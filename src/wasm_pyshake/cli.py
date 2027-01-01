@@ -14,7 +14,7 @@ from wasm_pyshake.build import Settings, improve
 from wasm_pyshake.entry import load_entry
 from wasm_pyshake.inputs import Sampler
 from wasm_pyshake.link import RUNTIME
-from wasm_pyshake.recipes import Recipe, matplotlib, numpy, opencv, pandas, pillow, scipy, sklearn
+from wasm_pyshake.recipes import Recipe, replace_once, matplotlib, numpy, opencv, pandas, pillow, scipy, sklearn
 from wasm_pyshake.report import FALLBACK, FIRST, write_report
 from wasm_pyshake.small import SmallBuild
 from wasm_pyshake.toolchain import Toolchain
@@ -98,9 +98,14 @@ def run_build(options: argparse.Namespace) -> None:
         (out / name).unlink(missing_ok=True)
         if name in ("webp.js", "files.js", "files.json"):
             continue
+        if name == "app.bin" and options.exact:
+            continue  # It already runs in runtime.wasm.
         source = next((f / name for f in (build, RUNTIME) if (f / name).exists()), None)
         if source and not (options.mode == "strip" and name in FALLBACK):
             shutil.copyfile(source, out / name)
+    if options.exact:
+        loader = (out / "python.js").read_text()
+        (out / "python.js").write_text(replace_once(loader, 'load("runtime.wasm", "app.bin")', 'load("runtime.wasm")'))
     write_services(out, "webp" in options.browser, whole.files, small.files)
     shaken = small.shaken
     print()

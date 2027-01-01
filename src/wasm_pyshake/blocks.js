@@ -244,6 +244,46 @@ export function countFunctions(wasm) {
   return functions;
 }
 
+export function countBodies(wasm) {
+  let count = 0;
+  mapSections(wasm, (id, body) => void (id === CODE && (count = new Reader(body).unsigned())));
+  return count;
+}
+
+/** The number of the function with this name. */
+export function findFunction(wasm, wanted) {
+  let found;
+  mapSections(wasm, (id, body) => {
+    if (id !== 0 || body.subarray(1, 1 + body[0]).toString() !== "name") return;
+    const reader = new Reader(body, 1 + body[0]);
+    while (reader.position < body.length) {
+      const kind = body[reader.position++];
+      const end = reader.unsigned() + reader.position;
+      if (kind === 1) {
+        for (let count = reader.unsigned(); count--; ) {
+          const [number, size] = [reader.unsigned(), reader.unsigned()];
+          if (body.subarray(reader.position, (reader.position += size)).toString() === wanted) found = number;
+        }
+      }
+      reader.position = end;
+    }
+  });
+  if (found === undefined) throw new Error(`There is no function named ${wanted}`);
+  return found;
+}
+
+/** Gives one function of the code section another body. */
+export function replaceBody(code, wanted, body) {
+  const reader = new Reader(code);
+  for (let count = reader.unsigned(), index = 0; index < count; index++) {
+    const start = reader.position;
+    const size = reader.unsigned();
+    reader.position += size;
+    if (index === wanted) return Buffer.concat([code.subarray(0, start), leb(body.length), body, code.subarray(reader.position)]);
+  }
+  throw new Error(`There is no function ${wanted}`);
+}
+
 /** Adds entries to a section that starts with their count. */
 export function append(body, entries) {
   const reader = new Reader(body);

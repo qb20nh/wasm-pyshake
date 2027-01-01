@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { guard, READ, readData, reserve, WRITTEN, WRITTEN_AT_START } from "../../src/wasm_pyshake/guard.js";
+import { freeze, guard, READ, readData, reserve, WRITTEN, WRITTEN_AT_START } from "../../src/wasm_pyshake/guard.js";
 import { dataNotes, prepareData } from "../../src/wasm_pyshake/runtime/exact.js";
 import { trace } from "../../src/wasm_pyshake/trace.js";
 import { assemble, skip } from "./assemble.js";
@@ -136,3 +136,17 @@ for (const [name, store] of [
     assert.equal(readData(file).subarray(0, BREAK).filter((value) => value).length, 0);
   });
 }
+
+test("a frozen program goes on from where it was", { skip }, () => {
+  const wasm = assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "ab") (data (i32.const 60) "\\00\\04\\00\\00")
+    (func $__wasm_call_ctors (export "ctors") (i32.store8 (i32.const 16) (i32.const 0)))
+    (func (export "begin") (i32.store8 (i32.const 17) (i32.const 120)) (i32.store8 (i32.const 90000) (i32.const 7)) (i32.store (i32.const 60) (i32.const 90112)))
+    (func (export "f") (param $x i32) (result i32) (i32.load8_u (local.get $x))))`);
+  const first = start(wasm);
+  first.begin();
+  const frozen = reserve(freeze(wasm, new Uint8Array(first.memory.buffer).slice(0, 90112)), BREAK);
+  const then = start(frozen);
+  then.ctors(); // This would set memory up again.
+  assert.deepEqual([16, 17, 90000].map(then.f), ["a".charCodeAt(0), 120, 7]);
+  assert.ok(then.f(BREAK + 2) > 1); // There is room for the shadow after it.
+});

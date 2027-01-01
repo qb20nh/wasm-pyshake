@@ -13,6 +13,6 @@ export const skip = assembler ? false : "wasm-as is not available";
 export function assemble(text) {
   const folder = mkdtempSync(join(tmpdir(), "wasm-"));
   writeFileSync(join(folder, "a.wat"), text);
-  execFileSync(assembler, ["--all-features", join(folder, "a.wat"), "-o", join(folder, "a.wasm")]);
+  execFileSync(assembler, ["--all-features", "-g", join(folder, "a.wat"), "-o", join(folder, "a.wasm")]);
   return readFileSync(join(folder, "a.wasm"));
 }
