@@ -136,6 +136,20 @@ def own():
             (os.rmdir if make is os.mkdir else os.unlink)(f"{folder}/{longest}")
         open(f"{folder}/a", "w").close()
         found.append([attempt(lambda: os.rename(f"{folder}/a", f"{folder}/{long}")), os.path.exists(f"{folder}/{long}"), attempt(lambda: open(f"{folder}/{long}")), os.listdir(folder)])
+    with tempfile.TemporaryDirectory() as folder:
+        for name in ("one", "one/in"): os.mkdir(f"{folder}/{name}")
+        open(f"{folder}/one/in/child", "w").close()
+        file = os.open(f"{folder}/one/in", os.O_RDONLY)
+        def child(): return attempt(lambda: os.stat("child", dir_fd=file).st_size)
+        parts = [child()]
+        os.rename(f"{folder}/one", f"{folder}/two")
+        parts += [child(), os.listdir(file), os.path.samestat(os.fstat(file), os.stat(f"{folder}/two/in"))]
+        os.unlink(f"{folder}/two/in/child")
+        os.rmdir(f"{folder}/two/in")
+        os.makedirs(f"{folder}/one/in")
+        open(f"{folder}/one/in/child", "w").close()
+        found.append([*parts, child(), os.listdir(file)])
+        os.close(file)
     before = os.path.exists("/tmp/stays")
     open("/tmp/stays", "w").close()
     return [*found, before, os.path.exists("/tmp/stays")]
@@ -155,7 +169,8 @@ def run(x): return repr([nothing(), own()])
                        ["OSError", "NotADirectoryError", "IsADirectoryError", "OSError", "None",
                         ["empty", "file", "full", "full/a", "full/in", "full/in/b", "other"]],
                        ["None", "None", ["file", "other", "other/a", "other/in", "other/in/b"], "full/in/b"],
-                       ["None", "OSError", True], ["None", "OSError", True], ["OSError", False, "OSError", ["a"]], False, True]  # fmt: skip
+                       ["None", "OSError", True], ["None", "OSError", True], ["OSError", False, "OSError", ["a"]],
+                       ["0", "0", ["child"], True, missing, []], False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):

@@ -791,15 +791,14 @@ class Shaker:
         owner, name = module, getattr(function, "id", None)
         if isinstance(function, ast.Attribute):
             target = self._module_of(function.value, module, {})
-            root = function.value
-            while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
-                root = root.func if isinstance(root, ast.Call) else root.value
-            if target is None and isinstance(root, ast.Name):
-                found = self._definition(module, root.id)
-                return {(found[0].name, found[1])} if found else set()
+            if target is None:
+                found = self._object(function.value, module)
+                return {found} if found else set()
             owner, name = self.modules.get(target), function.attr
         keys: set[str | tuple[str, str]] = set()
         found = owner and name and self._definition(owner, name)
+        if found and found[0].name == "copyreg":
+            return keys  # It is about objects of a class, which are not there without that class.
         for definition in found[0].scope[found[1]] if found else []:
             if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
                 self.decorators |= {id(node) for node in ast.walk(definition)}
@@ -826,11 +825,18 @@ class Shaker:
                     return True
         return False
 
-    def _changes(self, code: list, module: Module, seen: Set[int] = frozenset()) -> set[str | tuple[str, str]]:
-        """What the calls in some code can change, in the same form: objects that they get or
-        belong to, and what the functions that they call put something into."""
-        keys: set[str | tuple[str, str]] = set()
+    def _changes(self, code: list, module: Module, seen: set[int] | None = None) -> set[str | tuple[str, str]]:
+        """What some code can change, in the same form: objects that it sets a part of, those
+        that its calls get or belong to, and what the functions that it calls put something into."""
+        keys: set[str | tuple[str, str] | None] = set()
+        seen = set() if seen is None else seen
         for node in own_nodes(code):
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
+                keys.add(self._object(node, module))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in ("setattr", "delattr") and len(node.args) > 1:
+                owner, name = self._module_of(node.args[0], module, {}), node.args[1]
+                if owner in self.modules and isinstance(name, ast.Constant):
+                    keys.add((owner, name.value))
             if not isinstance(node, ast.Call):
                 continue
             keys |= self._registers_with(node.func, module)
@@ -843,11 +849,24 @@ class Shaker:
             found = isinstance(node.func, ast.Name) and self._definition(module, node.func.id)
             for item in found[0].scope[found[1]] if found and not is_standard(found[0].name) else []:
                 if isinstance(item, FUNCTIONS) and id(item) not in seen:
-                    keys |= self._changes(item.body, found[0], seen | {id(item)})
+                    seen.add(id(item))
+                    keys |= self._changes(item.body, found[0], seen)
                     for part in own_nodes(item.body):
                         if isinstance(part, ast.Global):
                             keys |= {(found[0].name, name) for name in part.names}
-        return keys
+        return keys - {None}
+
+    def _object(self, node: ast.expr, module: Module) -> tuple[str, str] | None:
+        """The module and the name of the object that an expression is, or is a part of."""
+        while isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+            if isinstance(node, ast.Attribute):
+                target = self._module_of(node.value, module, {})
+                if target in self.modules:
+                    found = self._definition(self.modules[target], node.attr)
+                    return (found[0].name, found[1]) if found else (target, node.attr)
+            node = node.func if isinstance(node, ast.Call) else node.value
+        found = isinstance(node, ast.Name) and self._definition(module, node.id)
+        return (found[0].name, found[1]) if found else None
 
     def _registers_classes(self, item: ast.ClassDef, module: Module) -> Set[str]:
         """What a class is put into by its metaclass, or by ``__init_subclass__`` of a base."""
@@ -885,16 +904,15 @@ class Shaker:
                 self.loads[name] |= self._registers(item, module)
             # Such as ``options.add("width", 80)``, also in a loop.
             effects = [item for item in module.always if not isinstance(item, (ast.Import, ast.ImportFrom))]
-            for node in own_nodes(effects):
-                if isinstance(node, ast.Call):
-                    self.loads[name] |= self._registers_with(node.func, module)
+            assigned = (item for items in module.scope.values() for item in items if isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)))
+            effects += [item for item in assigned if item.value and may_have_effects(item.value) and not self._describes_inputs(item.value, module)]
+            self.loads[name] |= self._changes(effects, module)
             for other, _ in self._own_imports(module):
                 self.loads[name] |= self._registers_when_loaded(other)
         return self.loads[name]
 
     def _own_imports(self, module: Module) -> list[tuple[str, ast.stmt]]:
-        """Modules of the same package that a module imports, with the statements."""
-        top = module.name.split(".")[0]
+        """Modules outside the standard library that a module imports, with the statements."""
         found = []
         for item in (item for items in module.scope.values() for item in items):
             if isinstance(item, ast.Import):
@@ -904,7 +922,7 @@ class Shaker:
                 names = [base, f"{base}.{item.names[0].name}"]
             else:
                 continue
-            found += [(name, item) for name in names if name in self.modules and name.split(".")[0] == top and name != module.name]
+            found += [(name, item) for name in names if name in self.modules and not is_standard(name) and name != module.name]
         return found
 
     def _follow(self, keys: Set[str | tuple[str, str]], item: ast.stmt, module: Module) -> None:

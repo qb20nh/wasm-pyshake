@@ -139,6 +139,11 @@ static int describe(const char *path, struct stat *result) {
     return done;
 }
 
+/* Where an open file or folder is now. The program can have given it another name. */
+static const char *place_of(struct open_file *found) {
+    return !found->own ? found->path : found->own->path ? found->own->path : "/tmp/\1removed";
+}
+
 /* The whole path, from the current folder, which is always the first one, or from one
  * that is open. NULL if it is not open. */
 static char *locate(int folder, const char *path) {
@@ -149,8 +154,9 @@ static char *locate(int folder, const char *path) {
     if (!found || !found->folder) {
         return NULL;
     }
-    char *joined = malloc(strlen(found->path) + strlen(path) + 2);
-    strcat(strcat(strcpy(joined, found->path), "/"), path);
+    const char *start = place_of(found);
+    char *joined = malloc(strlen(start) + strlen(path) + 2);
+    strcat(strcat(strcpy(joined, start), "/"), path);
     char *name = plain(joined);
     free(joined);
     return name;
@@ -172,7 +178,7 @@ int __syscall_fstat64(int file, intptr_t result) {
         return -EBADF;
     }
     int64_t size = found->folder ? FOLDER : found->own ? found->own->size : found->size;
-    return describe_as(found->path, size, found->own != NULL, (struct stat *)result);
+    return describe_as(place_of(found), size, found->own != NULL, (struct stat *)result);
 }
 
 int __syscall_newfstatat(int folder, intptr_t path, intptr_t result, int flags) {
@@ -244,17 +250,18 @@ int __syscall_openat(int folder, intptr_t path, int flags, ...) {
 
 /* The names in a folder: first those of files.js, then what the program made. */
 static int name_in(struct open_file *folder, int place, char *target, int size) {
-    int found = file_name(folder->path, place, target, size), known = 0;
+    const char *path = place_of(folder);
+    int found = file_name(path, place, target, size), known = 0;
     if (found >= 0) {
         return found;
     }
-    while (file_name(folder->path, known, target, size) >= 0) {
+    while (file_name(path, known, target, size) >= 0) {
         known++;
     }
-    size_t start = strlen(folder->path);
+    size_t start = strlen(path);
     start = start == 1 ? 0 : start;
     for (struct own *item = own_files; item; item = item->next) {
-        if (item->path && !strncmp(item->path, folder->path, start) && item->path[start] == '/'
+        if (item->path && !strncmp(item->path, path, start) && item->path[start] == '/'
             && !strchr(item->path + start + 1, '/') && known++ == place) {
             strncpy(target, item->path + start + 1, size); /* can_make checked that it fits */
             target[size - 1] = 0;

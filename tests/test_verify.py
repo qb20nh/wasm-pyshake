@@ -7,6 +7,7 @@ from wasm_pyshake.verify import (
     Outcome,
     check_deterministic,
     expected,
+    jobs_that_fit,
     mismatch,
     smallest,
     upper_bound,
@@ -97,3 +98,11 @@ def test_the_simplest_failing_input_is_found_although_the_time_runs_out():
     entry = Entry("app", "run", None, {"x": st.integers(0, 1000)})
     found = smallest(entry, fails, {"x": 900})
     assert 10 <= found["x"] <= 900
+
+
+@pytest.mark.parametrize("free, jobs", [(1, 1), (5, 2), (64, 8)])
+def test_fewer_calls_run_at_once_when_memory_is_short(monkeypatch, tmp_path, free, jobs):
+    (tmp_path / "meminfo").write_text(f"MemTotal: 99999999 kB\nMemAvailable: {free << 20} kB\n")
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
+    assert jobs_that_fit(tmp_path / "meminfo") == jobs
+    assert jobs_that_fit(tmp_path / "absent") == 8

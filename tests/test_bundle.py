@@ -131,3 +131,11 @@ def test_a_package_comes_before_a_module_with_the_same_name(tmp_path):
     (tmp_path / "both.py").write_text("module")
     sources, packages = read_sources([tmp_path])
     assert sources["both"] == "package" and packages == {"both"}
+
+
+def test_sources_can_have_any_encoding_that_python_reads(tmp_path):
+    (tmp_path / "marked.py").write_bytes(b"\xef\xbb\xbfx = '\xea\xb0\x80'\r\n")
+    (tmp_path / "latin.py").write_bytes(b"# coding: latin-1\nx = '\xe9'\n")
+    (tmp_path / "broken.py").write_bytes(b"x = '\xe9'\n")
+    sources, _ = read_sources([tmp_path])
+    assert sources == {"marked": "x = '가'\n", "latin": "# coding: latin-1\nx = 'é'\n"}

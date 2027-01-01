@@ -555,18 +555,17 @@ def expand_named_tuple(node: ast.ClassDef, names: list[str], settled: Settled) -
             if isinstance(item, ast.AnnAssign):
                 item.needed = True
         return
-    defaults = [
-        ast.Assign([ast.Name(name, ast.Store())], value) for name, value in fields if value
-    ]
-    own = [item for item in without_fields(node, fields) if not isinstance(item, ast.Pass)]
+    defaults = {name: ast.Assign([ast.Name(name, ast.Store())], value) for name, value in fields if value}
+    own = [item for item in without_fields(node, fields, defaults) if not isinstance(item, ast.Pass)]
     present = {item.name for item in own if isinstance(item, FUNCTIONS)}
+    present |= {part.id for part in own_nodes(own) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
     made = [
         item
         for item in named_tuple_methods(fields)
         if getattr(item, "name", "") not in present
     ]
     node.bases[names.index("NamedTuple")] = ast.Name("tuple", ast.Load())
-    node.body = [*place(defaults, node), *place(made, node), *own]
+    node.body = [*own, *place(made, node)]  # The methods have the defaults, so they come last.
 
 
 def expand_namedtuple_call(node: ast.Assign, settled: Settled) -> ast.ClassDef | None:

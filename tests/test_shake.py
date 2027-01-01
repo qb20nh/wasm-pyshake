@@ -1225,3 +1225,54 @@ def test_strategies_go_although_they_get_what_the_program_uses():
     """, kinds="import hypothesis.strategies as s\ndef rows(items): return s.lists(s.sampled_from(items))\n")
     assert result.modules.keys() & {"kinds", "hypothesis"} == set() and not {"hypothesis", "wasm_pyshake"} & result.c_modules
     assert "KEPT" in text(result)
+
+
+def test_the_body_of_a_named_tuple_runs_in_order():
+    result = assert_same("""
+        from typing import NamedTuple
+        seen = []
+        def see(x): seen.append(x); return x
+        def show(self): return "shown"
+        class A(NamedTuple):
+            origin = see(0)
+            x: int = origin
+            step = see(x + 1)
+            y: int = see(step + 1)
+            last = see(y)
+            __repr__ = show
+            def total(self): return self.x + self.y + self.last
+        def run(x): return repr(A()), tuple(A(5)), A().total(), A.step, A.origin, seen, A._field_defaults
+    """, 1)
+    assert "typing" not in result.modules
+
+
+@pytest.mark.parametrize("plugin", [
+    "import registry\nregistry.NAMES.append('x')", "from registry import NAMES\nNAMES.append('x')", "import registry as r\nr.NAMES += ['x']",
+    "import registry\nregistry.NAMES[:] = ['x']", "import registry\nregistry.NAMES = ['x']", "import registry\nunused = registry.NAMES.append('x')",
+    "import registry\ndef fill(): registry.NAMES.append('x')\nfill()", "import more", "from registry import add\n@add\ndef x(): pass",
+    "import registry\nfor name in 'xy': registry.NAMES.append(name)", "import registry\nregistry.TABLE['x'] = 1",
+    "from registry import fill\nunused = fill('x')", "import registry\nsetattr(registry, 'NAMES', ['x'])",
+])
+def test_imports_stay_for_what_they_change_although_only_unused_code_names_them(plugin):
+    assert_same("""
+        import registry
+        import plugin
+        def unused(): return plugin.x
+        def run(x): return registry.NAMES, registry.TABLE
+    """, 1, plugin=plugin, more="import registry\nregistry.NAMES.append('x')", registry="""
+        NAMES = []
+        TABLE = {}
+        def add(f): NAMES.append(f.__name__); return f
+        def fill(x): NAMES.append(x)
+    """)
+
+
+def test_imports_that_only_unused_code_names_go_if_they_change_nothing():
+    result = assert_same("""
+        import copy
+        import registry
+        import plugin
+        def unused(): return plugin.x
+        def run(x): return copy.copy(registry.NAMES)
+    """, 1, plugin="import copyreg, registry\nregistry.OTHER.append(1)\nlocal = []\nlocal.append(2)\nclass A: pass\ncopyreg.pickle(A, repr)", registry="NAMES = []\nOTHER = []")
+    assert "plugin" not in result.modules

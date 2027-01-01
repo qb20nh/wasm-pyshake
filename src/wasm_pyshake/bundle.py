@@ -37,9 +37,10 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
                 continue
             name = ".".join(parts).removesuffix(".__init__")
             try:
-                sources[name] = path.read_text("utf-8")
-            except UnicodeDecodeError:
-                continue  # An encoding test inside the standard library.
+                # A file can name its encoding, or begin with a mark for it.
+                sources[name] = importlib.util.decode_source(path.read_bytes())
+            except (LookupError, SyntaxError, UnicodeDecodeError):
+                continue  # Python cannot read it either, such as some tests in the standard library.
             packages.discard(name)
             if path.name == "__init__.py":
                 packages.add(name)

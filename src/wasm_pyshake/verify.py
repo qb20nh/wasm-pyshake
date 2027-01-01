@@ -8,6 +8,7 @@ import json
 import math
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,20 @@ class Measured:
     files: set[str]  # that it opened
 
 
+# What one process with a large program can need.
+MEMORY_OF_A_JOB = 2 << 20  # kilobytes
+
+
+def jobs_that_fit(meminfo: Path = Path("/proc/meminfo")) -> int:
+    """How many calls to run at once: one for each processor, if there is enough memory."""
+    jobs = os.cpu_count() or 1
+    if meminfo.exists():  # only on Linux
+        free = re.search(r"^MemAvailable: *(\d+)", meminfo.read_text(), re.MULTILINE)
+        if free:
+            jobs = min(jobs, max(1, int(free[1]) // MEMORY_OF_A_JOB))
+    return jobs
+
+
 def run(
     folder: Path,
     small: tuple[str, str | None],
@@ -106,7 +121,7 @@ def run(
         functions: whether to note the Python functions and lines that run
         more: other settings of node.js
     """
-    jobs = max(1, min(jobs or os.cpu_count() or 1, len(inputs)))
+    jobs = max(1, min(jobs or jobs_that_fit(), len(inputs)))
     # Some calls take much longer than others, so nobody gets too many at once.
     count = min(len(inputs), jobs * 4) if jobs > 1 and len(inputs) >= jobs * 8 else jobs
 
