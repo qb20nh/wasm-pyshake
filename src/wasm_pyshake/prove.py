@@ -11,7 +11,7 @@ from pathlib import Path
 
 from wasm_pyshake.toolchain import Toolchain
 
-SCRIPT = Path(__file__).with_name("prove.js")
+SCRIPT = Path(__file__).resolve().with_name("prove.js")
 WASMSHAKE = (
     "wasmshake-0.10.4",
     "6d883df2b17c1a6da5eebc8938f80c27978b768939a8a7bf200e71a6166fb67f",

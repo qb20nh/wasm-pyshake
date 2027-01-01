@@ -1,10 +1,13 @@
 import ast
+import decimal
 import marshal
+from pathlib import Path
 
 import pytest
 from shaking import shaken
 
-from wasm_pyshake.bundle import bloom, bloom_has, pack, read_sources, unpack
+from wasm_pyshake.bundle import bloom, bloom_has, host_c_modules, pack, read_sources, unpack
+from wasm_pyshake.shake import resolve_c_modules
 
 
 def test_bloom_has_every_removed_name():
@@ -113,3 +116,10 @@ def test_places_are_set_where_a_program_looks_at_them():
     assert run(pack="'text'\nfrom __future__ import annotations\nx = __file__", other="") == {"pack": {"__file__": "/lib/pack/__init__.py"}, "other": {}}
     assert run(pack="", other="import pack\nx = pack.__path__") == {"pack": {"__path__": ["/lib/pack"]}, "other": {}}
     assert run(pack="", other="import pack\nx = pack.__file__")["pack"] == {"__file__": "/lib/pack/__init__.py"}
+
+
+def test_the_fast_decimal_module_is_chosen_over_the_python_one():
+    # decimal.py also asks the C module for its version.
+    tree = ast.parse(Path(decimal.__file__).read_text())
+    resolve_c_modules(tree, host_c_modules(), {"_pydecimal": ""})
+    assert "_pydecimal" not in ast.unparse(tree)

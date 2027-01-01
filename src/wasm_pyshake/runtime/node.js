@@ -60,6 +60,8 @@ const note = (index) => {
 
 // What was written before a call is not there any more after a reset.
 let atStart;
+const seen = settings.seen && new Uint8Array(readFileSync(settings.seen));
+let prepared;
 const READ = 2;
 /** Visit all bytes of the words that are not zero, which are few. */
 const eachWord = (notes, visit) => {
@@ -75,21 +77,27 @@ const startNotes = () => {
     // What replaces data before the first call does that every time.
     new Uint8Array(instance.exports.stores.buffer).fill(0);
   }
+  if (seen && prepared !== notes.buffer) {
+    // The file will have these, so nothing has to tell that they were replaced.
+    prepared = notes.buffer;
+    for (let i = 0; i < settings.end; i++) if (seen[i] === 3) notes[i] = READ;
+  }
   eachWord(notes, (i) => {
     if (notes[i] !== READ) notes[i] = atStart[i];
   });
 };
 const ran = new Set();
 const keepFunctions = (text = instance?.functionsRan() ?? "") => text.split("\n").forEach((line) => line && ran.add(line));
-let total = settings.seen && new Uint8Array(readFileSync(settings.seen)), stores;
+let total, stores;
 const keepNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
   if (total?.length !== notes.length) {
-    const seen = total ?? [];
+    const before = total ?? seen?.subarray(0, settings.end) ?? [];
     total = new Uint8Array(notes.length);
-    total.set(seen.subarray?.(0, settings.end) ?? seen);
+    total.set(before);
   }
-  let found = 0; // bytes that no call before this one read
+  // Bytes that no call before this one read, and instructions that were not known to replace some.
+  let found = 0;
   eachWord(notes, (i) => {
     if (!notes[i]) return;
     const note = notes[i] === READ ? 3 : atStart[i] ? 1 : 2;
@@ -99,7 +107,9 @@ const keepNotes = () => {
   const own = new Uint8Array(instance.exports.stores.buffer);
   stores ??= new Uint8Array(own.length);
   eachWord(own, (i) => {
-    if (own[i]) stores[i] = 1;
+    if (!own[i] || stores[i]) return;
+    stores[i] = 1;
+    if (!seen?.[settings.end + i]) found++;
   });
   return found;
 };
@@ -223,6 +233,7 @@ for (let position = 0; position < data.length; ) {
   blocks = 0;
   const line = await call(data.subarray(position - size, position));
   if (used && instance) line.data = keepNotes();
+  if (instance) line.memory = instance.memory();
   if (cover && instance) line.blocks = blocks + note(index);
   lines.push(line);
 }

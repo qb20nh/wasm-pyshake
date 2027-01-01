@@ -279,13 +279,21 @@ class SmallBuild:
                 self._make_smallest("stripped.wasm", "runtime.wasm")
         used, stores, found = notes(folder, "stripped.wasm", None, self.inputs)
         self._expect_same(found.outcomes)
+        used = self._feed(used, stores)
+        # Now all data that the file will have is known. So fewer instructions replace other data.
+        (folder / "used").write_bytes(used + bytes(len(stores)))
+        _, stores, _ = notes(folder, "stripped.wasm", None, self.inputs, seen=str(folder / "used"), end=len(used))
         (folder / "used").write_bytes(used + stores)
-        self._feed(used, stores)
         self._guard("guard", "stripped.wasm", "runtime.wasm", folder / "used")
         self._expect_same(self.run(self.inputs, full=False))
 
     def run_from(self, wasm: str) -> list[Outcome]:
         return run(self.folder, (wasm, None), self.inputs).outcomes
+
+    @property
+    def most(self) -> int:
+        """How much memory the largest call needs."""
+        return max(outcome.memory for outcome in self.outcomes)
 
     def _freeze(self) -> None:
         """Write started.wasm: all code, and the memory of the program after it started.
@@ -302,16 +310,20 @@ class SmallBuild:
         start = int.from_bytes(data_of(whole.read_bytes())[place : place + 4], "little")
         clear_freed(image, first_block(image, start))
         memory.write_bytes(image)
-        self._guard("freeze", whole.name, "started.wasm", place, memory, folder / "runtime.mjs")
+        self._guard("freeze", whole.name, "started.wasm", place, memory, folder / "runtime.mjs", self.most)
 
-    def _feed(self, used: bytes, stores: bytes) -> None:
+    def _feed(self, used: bytes, stores: bytes) -> bytes:
         """Look for more data that inputs read, with many of them.
 
         Few inputs are enough to find the code. But there is data for each small number, for
         example, and an input with another one would need the full build. The calls are fast
         now, so this tries many, and keeps those that read something new.
+
+        Returns:
+            a note for each byte of data, for all inputs
         """
         self.fed = []
+        (self.folder / "used").write_bytes(used + stores)
         end, count = time.monotonic() + self.feed_seconds, 16
         while self.feed and time.monotonic() < end:
             batch = list(islice(self.feed, count))
@@ -319,12 +331,13 @@ class SmallBuild:
             more, also, found = notes(self.folder, "stripped.wasm", None, batch, seen=str(self.folder / "used"), end=len(used))
             used, stores = bytes(map(max, used, more)), bytes(map(max, stores, also))
             (self.folder / "used").write_bytes(used + stores)
-            useful = [(i, o) for i, o in zip(batch, found.outcomes, strict=True) if o.data and not o.missing]
+            useful = [(i, o) for i, o in zip(batch, found.outcomes, strict=True) if o.data and not o.missing and o.memory < self.most * 2]
             self.fed += [i for i, o in zip(batch, found.outcomes, strict=True) if o.data or o.missing]
             self.inputs += [i for i, _ in useful]
             self.outcomes += [o for _, o in useful]
             # Starting takes a while, so a batch should have work for some seconds.
             count = max(16, min(4000, int(count * 8 / (time.monotonic() - begin))))
+        return used
 
     def _guard(self, mode: str, source: str, target: str, *rest: Path | int) -> None:
         script = blocks.SCRIPT.with_name("guard.js")

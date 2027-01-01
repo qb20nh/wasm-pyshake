@@ -161,12 +161,12 @@ export async function startInstance(createModule, wasm, app, record = false, sta
         module.HEAPU8.set(saved);
         module.HEAPU8.fill(0, saved.length, last);
       };
+  const memoryUsed = () => guard(() => module._heap_end());
   let used = false;
   const reset = () => {
     // Notes about functions must last from call to call.
     if (!used || record) return;
-    const last = guard(() => module._heap_end());
-    restore(last);
+    restore(memoryUsed());
     used = false;
   };
   return {
@@ -191,9 +191,13 @@ export async function startInstance(createModule, wasm, app, record = false, sta
       session.begin(() => module.HEAPU8.buffer);
       used = true;
       const kind = guard(() => module._call(place(data), data.length));
+      // What is after the limit says what is missing, and the call can have changed that.
+      if (notes && memoryUsed() > notes.limit) throw new MissingCode(undefined, new Error("It needs more memory"));
       if (kind === ERROR) throw failure();
       return { text: kind === TEXT, bytes: read() };
     },
     functionsRan,
+    /** Where the memory ends that the program got so far. */
+    memory: memoryUsed,
   };
 }

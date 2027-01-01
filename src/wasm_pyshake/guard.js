@@ -1,17 +1,19 @@
 // Makes a file that has only the data that a program read, and that notices when
 // the program reads anything else.
 //
-//   node guard.js freeze <in> <out> <break> <memory> <runtime.mjs>
+//   node guard.js freeze <in> <out> <break> <memory> <runtime.mjs> <most>
 //   node guard.js guard <in> <out> <used>
 //
 // First, ``freeze`` puts the memory that the program has after it started into the file.
 // All calls begin from there, so what only the start needed is not used any more: its
 // code, the Python code in app.bin, and all objects that no call looks at.
 //
-// Then it makes room for a shadow: a byte for each byte of data, which is
-// not zero if that one is missing. ``break`` is the address of the variable with the
-// first address that the program has not used, which this moves up. All measurements
-// must be done after that: other addresses can make a program take other paths.
+// Data that a program read is told from any other by its shadow: a byte for each byte of
+// data, which is not zero if that one is missing. It is the same distance after each
+// address, and that is more than the program can use. So a check is a single instruction,
+// also for addresses that are not in the data: nothing ever writes to their shadow, so they
+// take no real memory. ``break`` is the address of the variable with the first address that
+// the program has not used.
 //
 // ``used`` has a note for each byte of data, as node.js writes them. After those comes
 // a byte for each instruction that writes memory: whether it replaces data that nobody
@@ -83,11 +85,16 @@ const ranges = (length, inside, wanted = () => true) => {
   return result;
 };
 
-// The longest that one instruction reads. The shadow has room for that at both ends.
+// The longest that one instruction reads.
 const EDGE = 8;
-// After the shadow comes a byte for so many bytes of it (a power of two). It is set when
-// that part of the shadow changes, so that few of them have to be restored after a call.
+// There is a byte for so many bytes of the shadow (a power of two). It is set when that
+// part of the shadow changes, so that few of them have to be restored after a call.
 const CHANGE = 12;
+// A program can use so much more memory than it had when it was frozen, and twice the most
+// that it was seen to use. A call that needs even more has to run in the full build.
+const FREE = 2 ** 27;
+// The shadow takes as many addresses as the program, and there are 2 ** 32.
+const MOST_MEMORY = 2 ** 31 - 2 ** 20;
 
 const ROOM = "pyshake.room", PACKED = "pyshake.data";
 const PAGE = 65536;
@@ -110,13 +117,8 @@ const inFewPieces = (memory) => {
   return data;
 };
 
-/** The section for memory, with another size to start with. */
-const withPages = (body, change) => {
-  const reader = new Reader(body);
-  const [count, flags, least] = [reader.unsigned(), body[reader.position++], reader.unsigned()];
-  if (count !== 1) throw new Error("Expected one memory");
-  return Buffer.concat([Buffer.of(1, flags), leb(change(least)), body.subarray(reader.position)]);
-};
+/** The section for a memory that always has this size. */
+const withSize = (size) => Buffer.concat([Buffer.of(1, 1), leb(size / PAGE), leb(size / PAGE)]);
 
 /** The file with this memory, and without the code that sets memory up. */
 export function freeze(wasm, memory, glue) {
@@ -124,7 +126,6 @@ export function freeze(wasm, memory, glue) {
   const data = inFewPieces(memory);
   const imported = countFunctions(wasm) - countBodies(wasm);
   const frozen = mapSections(wasm, (id, body) => {
-    if (id === 5) return withPages(body, (least) => Math.max(least, Math.ceil(memory.length / PAGE)));
     // Notes of the linker. They would be wrong now.
     if (id === 0 && /^(linking|reloc\.|\.debug)/.test(body.subarray(1, 1 + body[0]))) return null;
     if (id === 10) return replaceBody(body, start - imported, Buffer.of(0, 0x0b));
@@ -168,22 +169,20 @@ function renamed(body, names, wanted) {
   return Buffer.concat([leb(kept.length), ...kept]);
 }
 
-/** Move what the program uses while it runs up, to make room for a shadow of its data. */
-export function reserve(wasm, breakAt) {
+/**
+ * Add notes about where the data is, which later steps can make shorter. And give the program
+ * all its memory at once, so that it has no use for code that asks for more.
+ */
+export function locate(wasm, breakAt, most = 0) {
   const memory = readData(wasm);
   const start = Math.max(0, memory.findIndex((value) => value) - EDGE) & ~7;
   const size = ((memory.length - start + 7) & ~7) + EDGE;
-  const first = new DataView(memory.buffer).getUint32(breakAt, true);
-  if (first % 8 || first < memory.length) throw new Error("The program does not start where it should");
-  // Whole pages, so that all addresses change as little as possible.
-  const pages = Math.ceil((size + EDGE + (size >> CHANGE) + 1) / PAGE);
-  new DataView(memory.buffer).setUint32(breakAt, first + pages * PAGE, true);
-  const data = inFewPieces(memory);
-  const result = mapSections(wasm, (id, body) => {
-    if (id === 5) return withPages(body, (least) => least + pages);
-    return id === 11 ? data.body : id === 12 ? leb(data.count) : body;
-  });
-  return Buffer.concat([result, custom(ROOM, { start, size, first })]);
+  const free = new DataView(memory.buffer).getUint32(breakAt, true);
+  if (free < memory.length) throw new Error("The program does not start where it should");
+  // The program must stay below this.
+  const limit = Math.ceil(Math.min(MOST_MEMORY, Math.max(free + FREE, most * 2)) / PAGE) * PAGE;
+  const large = mapSections(wasm, (id, body) => (id === 5 ? withSize(limit) : body));
+  return Buffer.concat([large, custom(ROOM, { start, size, limit })]);
 }
 
 export function guard(wasm, used, stores = used.subarray(readData(wasm).length)) {
@@ -191,11 +190,13 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   mapSections(wasm, (id, body) => {
     if (isRoom(id, body)) room = JSON.parse(body.subarray(1 + body[0]));
   });
-  const { start, size, first } = room;
+  const { start, size, limit } = room;
   const memory = readData(wasm);
   if (memory.length > used.length) throw new Error("There are not enough notes for this data");
+  // After the memory of the program is where changes are noted.
+  const parts = (size >> CHANGE) + 1;
   // The shadow of the byte at an address is this much after it.
-  const shift = first - start;
+  const shift = limit + Math.ceil(parts / PAGE) * PAGE;
 
   // A byte whose value is KEY would look as if it was missing. Take the rarest value.
   const seen = new Array(256).fill(0);
@@ -218,35 +219,35 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   const added = [];
   const made = new Map();
   const get = [0x20, 0];
-  // The address, or the end of the shadow if it is outside the data. This has no
-  // branch, so all of it runs, and nothing in it depends on guesses of the processor.
-  const place = (address, local) => [
-    ...address, 0x41, ...signed(start), 0x6b, 0x22, ...leb(local), // address - start
-    0x41, ...signed(size), // the end
-    0x20, ...leb(local), 0x41, ...signed(size), 0x49, 0x1b, // select, if below the end
-  ];
   const once = (name, make) => {
     if (!made.has(name)) made.set(name, functions + added.push(make()) - 1);
     return made.get(name);
   };
-  const changes = first + size + EDGE;
-  const changed = (local) => [0x20, local, 0x41, CHANGE, 0x76, 0x41, 1, 0x3a, 0, ...leb(changes)];
+  const stop = [0x04, 0x40, 0x00, 0x0b]; // if, unreachable
+  const end = start + size;
+  // Note that the shadow of an address changed.
+  const changed = (address) => [...address, 0x41, ...signed(start), 0x6b, 0x41, CHANGE, 0x76, 0x41, 1, 0x3a, 0, ...leb(limit)];
   const clears = (code, offset) =>
     once(`clear ${code} ${offset}`, () => {
-      const [size, type] = STORES[code];
-      const [zero, clear] = { 1: [0x41, 0x3a], 2: [0x41, 0x3b], 4: [0x41, 0x36], 8: [0x42, 0x37] }[size];
-      const address = offset ? [...get, 0x41, ...signed(offset), 0x6a] : get;
-      return { parameters: [I32, type], results: [], locals: [[1, I32]], body: [
-        ...get, 0x20, 1, code, 0, ...leb(offset), ...place(address, 2), 0x22, 2, zero, 0, clear, 0, ...leb(first),
-        ...changed(2),
+      const [width, type] = STORES[code];
+      const [load, wide] = SHADOW_LOAD[width];
+      const clear = { 1: 0x3a, 2: 0x3b, 4: 0x36, 8: 0x37 }[width];
+      return { parameters: [I32, type], results: [], locals: [], body: [
+        ...get, 0x20, 1, code, 0, ...leb(offset),
+        ...get, load, 0, ...leb(offset + shift), ...(wide ? [0x50, 0x45] : []), 0x04, 0x40,
+        ...get, wide ? 0x42 : 0x41, 0, clear, 0, ...leb(offset + shift),
+        ...changed([...get, 0x41, ...signed(offset), 0x6a]), 0x0b,
       ] };
     });
   // The same for any number of bytes, given an address and a size.
   const clearAll = () =>
     once("clear", () => ({ parameters: [I32, I32], results: [], locals: [[2, I32]], body: [
-      0x02, 0x40, 0x03, 0x40,
+      0x02, 0x40,
+      ...get, 0x41, ...signed(end), 0x4f, 0x0d, 0, // all of it is after the data
+      0x03, 0x40,
       0x20, 2, 0x20, 1, 0x4f, 0x0d, 1, // all bytes done
-      ...place([0x20, 0, 0x20, 2, 0x6a], 3), 0x22, 3, 0x41, 0, 0x3a, 0, ...leb(first), ...changed(3),
+      ...get, 0x20, 2, 0x6a, 0x22, 3, 0x2d, 0, ...leb(shift), 0x04, 0x40,
+      0x20, 3, 0x41, 0, 0x3a, 0, ...leb(shift), ...changed([0x20, 3]), 0x0b,
       0x20, 2, 0x41, 1, 0x6a, 0x21, 2, 0x0c, 0, 0x0b, 0x0b,
     ] }));
   const thenClear = (name, inner) =>
@@ -265,8 +266,8 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
       const own = sizes[index].locals;
       const [load, wide] = SHADOW_LOAD[LOADS[code]];
       return { instead: Buffer.from([
-        ...place([0x22, ...leb(own), ...(offset ? [0x41, ...signed(offset), 0x6a] : [])], own + 1), load, 0, ...leb(first),
-        ...(wide ? [0x50, 0x45] : []), 0x04, 0x40, 0x00, 0x0b, 0x20, ...leb(own), code, 0, ...leb(offset),
+        0x22, ...leb(own), load, 0, ...leb(offset + shift), ...(wide ? [0x50, 0x45] : []), ...stop,
+        0x20, ...leb(own), code, 0, ...leb(offset),
       ]) };
     }
     if (code in STORES) {
@@ -279,12 +280,12 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
       return stores[store++] ? { instead: Buffer.from([0x10, ...leb(thenClear("fill", [0xfc, 11, 0]))]) } : null;
     }
     if (isCopy(code, reader, at)) {
-      copy ??= functions + added.push({ parameters: [I32, I32, I32], results: [], locals: [[2, I32]], body: [
+      copy ??= functions + added.push({ parameters: [I32, I32, I32], results: [], locals: [[1, I32]], body: [
         0x02, 0x40,
-        0x20, 1, 0x41, ...signed(start + size), 0x4f, 0x0d, 0, // the source is after the data
+        0x20, 1, 0x41, ...signed(end), 0x4f, 0x0d, 0, // the source is after the data
         0x03, 0x40,
         0x20, 3, 0x20, 2, 0x4f, 0x0d, 1, // all bytes checked
-        ...place([0x20, 1, 0x20, 3, 0x6a], 4), 0x2d, 0, ...leb(first), 0x04, 0x40, 0x00, 0x0b,
+        0x20, 1, 0x20, 3, 0x6a, 0x2d, 0, ...leb(shift), ...stop,
         0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b,
         0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 10, 0, 0,
       ] }) - 1;
@@ -293,11 +294,14 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     }
     return null;
   };
-  const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change, () => 2) : body)), added);
+  const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change, () => 1) : body)), added);
   return Buffer.concat([
-    mapSections(guarded, (id, body) => (isRoom(id, body) || id === 11 || id === 12 ? null : body)),
+    mapSections(guarded, (id, body) => {
+      if (id === 5) return withSize(2 * shift);
+      return isRoom(id, body) || id === 11 || id === 12 ? null : body;
+    }),
     section(PACKED, pack(data)),
-    custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero, first, changes, parts: (size >> CHANGE) + 1, change: 1 << CHANGE }),
+    custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero, limit, parts, change: 1 << CHANGE }),
   ]);
 }
 
@@ -336,7 +340,7 @@ export function writeData(memory, gap = 1) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [mode, input, output, last, memory, glue] = process.argv.slice(2);
+  const [mode, input, output, last, memory, glue, most] = process.argv.slice(2);
   const wasm = readFileSync(input);
-  writeFileSync(output, mode === "freeze" ? reserve(freeze(wasm, readFileSync(memory), readFileSync(glue, "utf8")), Number(last)) : guard(wasm, readFileSync(last)));
+  writeFileSync(output, mode === "freeze" ? locate(freeze(wasm, readFileSync(memory), readFileSync(glue, "utf8")), Number(last), Number(most)) : guard(wasm, readFileSync(last)));
 }

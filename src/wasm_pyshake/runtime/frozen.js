@@ -1,24 +1,8 @@
 // Starts a frozen build. It has its memory already, so there is little left to do for
 // JavaScript, and runtime.mjs is not needed.
 
-const PAGE = 65536;
-const MOST = 2 ** 31; // what link.py allows
-
 /** What C code of a frozen build can call, by name. ``memory`` tells where the program's memory is. */
 const own = (memory) => ({
-  emscripten_resize_heap(wanted) {
-    const size = memory().buffer.byteLength;
-    if (wanted >>> 0 > MOST) return 0;
-    // Some more, because there are often many small steps.
-    const next = Math.min(MOST, Math.max(wanted >>> 0, size * 1.2));
-    try {
-      memory().grow(Math.ceil((next - size) / PAGE));
-      return 1;
-    } catch {
-      return 0;
-    }
-  },
-  emscripten_get_heap_max: () => MOST,
   _gmtime_js(time, target) {
     const date = new Date(Number(time) * 1000);
     const year = date.getUTCFullYear();
@@ -45,8 +29,7 @@ export async function startFrozen(wasm, services, prepare) {
   prepare(exports);
   return {
     get HEAPU8() {
-      // It is another one after memory grew.
-      return bytes?.length ? bytes : (bytes = new Uint8Array(exports.memory.buffer));
+      return (bytes ??= new Uint8Array(exports.memory.buffer)); // It never grows.
     },
     ...Object.fromEntries(Object.entries(exports).map(([name, item]) => [`_${name}`, item])),
   };

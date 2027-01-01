@@ -119,6 +119,10 @@ def add_place(tree: ast.Module, name: str, is_package: bool, asked: Set[str]) ->
     tree.body[start:start] = ast.parse("\n".join(lines)).body
 
 
+# Names that every module has, so they say nothing about it.
+EVERY_MODULE = {"__doc__", "__file__", "__loader__", "__name__", "__package__", "__spec__"}
+
+
 def host_c_modules() -> dict[str, set[str]]:
     """The names in each C module of the Python that runs this tool."""
     names = {name for name in sys.stdlib_module_names if name not in ("antigravity", "this")}
@@ -129,9 +133,7 @@ def host_c_modules() -> dict[str, set[str]]:
         except (ImportError, ValueError):
             continue
         if spec and spec.origin and not spec.origin.endswith((".py", ".pyc")) and spec.origin != "frozen":
-            modules[name] = {
-                item for item in dir(importlib.import_module(name)) if not item.startswith("__")
-            }
+            modules[name] = set(dir(importlib.import_module(name))) - EVERY_MODULE
     return modules
 
 

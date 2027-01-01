@@ -54,34 +54,35 @@ export function prepareData(memory, { start, end, shift, key, alsoKey, zero, dat
 }
 
 // Parts of this size are restored if the program can use anything in them.
-const BLOCK = 1024;
+const BLOCK = 128;
 
 /**
  * A function that makes memory as it was when ``saved`` was copied from it, up to ``last``.
  * What is missing cannot be read, so it does not matter what a call has written there.
  */
-export function restorer(getMemory, saved, { start, end, shift, first, changes, parts, change }) {
+export function restorer(getMemory, saved, { start, end, shift, limit, parts, change }) {
+  // A part can change with the one before it, by one instruction.
+  const size = (part) => Math.min(change + 8, end + 8 - start - part * change);
+  const shadow = getMemory().slice(start + shift, end + shift + 8);
   const places = [];
   for (let from = start; from < end; from += BLOCK) {
     const to = Math.min(from + BLOCK, end);
-    if (saved.subarray(from + shift, to + shift).includes(0)) {
+    if (shadow.subarray(from - start, to - start).includes(0)) {
       if (places.at(-1)?.[1] === from) places.at(-1)[1] = to;
       else places.push([from, to]);
     }
   }
-  // Only the shadow and its notes are from here to the heap that calls use.
-  const rest = changes + parts;
+  places.push([end, saved.length]);
   const copies = places.map(([from, to]) => [saved.subarray(from, to), from]);
   return (last) => {
     const memory = getMemory();
     for (const [bytes, from] of copies) memory.set(bytes, from);
     for (let i = 0; i < parts; i++) {
-      if (!memory[changes + i]) continue;
-      memory[changes + i] = 0;
-      const from = first + i * change;
-      memory.set(saved.subarray(from, Math.min(from + change + 8, changes)), from);
+      if (!memory[limit + i]) continue;
+      memory[limit + i] = 0;
+      const from = i * change;
+      memory.set(shadow.subarray(from, from + size(i)), start + shift + from);
     }
-    memory.set(saved.subarray(rest), rest);
     memory.fill(0, saved.length, last);
   };
 }

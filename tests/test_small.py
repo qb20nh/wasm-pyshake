@@ -281,6 +281,17 @@ def test_an_exact_build_reruns_with_the_full_one_for_other_inputs(exact, way, x,
     assert found.result == result
 
 
+def test_an_exact_build_has_enough_memory_for_all_measured_inputs(toolchain, tmp_path):
+    (tmp_path / "large_app.py").write_text("def run(x): return bytearray(x) and 'made'")
+    whole = build_whole(toolchain, Entry("large_app", "run", None, {}), [tmp_path], [], tmp_path / "out")
+    small = SmallBuild(toolchain, whole, exact=True)
+    small.add([{"x": 1 << 20}, {"x": 140 << 20}])
+    small.measure()
+    small.write()
+    (found,) = small.run([{"x": 130 << 20}], full=False)
+    assert (found.result, found.missing) == ("made", None)
+
+
 def test_functions_that_are_only_looked_at_are_found_at_once(toolchain, built, tmp_path_factory):
     whole = build_whole(toolchain, Entry("paths_app", "run", None, {}), [built.parent], [], tmp_path_factory.mktemp("look"))
     small = SmallBuild(toolchain, whole)

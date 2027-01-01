@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Set
 from pathlib import Path
 
-SCRIPT = Path(__file__).with_name("blocks.js")
+SCRIPT = Path(__file__).resolve().with_name("blocks.js")
 
 
 def node(*arguments: str | Path) -> None:
