@@ -20,13 +20,11 @@ export function unpack(data, memory) {
   };
   const gaps = Array.from({ length: number() }, number);
   const lengths = gaps.map(number);
-  const words = (data.length - position) / 4;
   let address = 0;
   gaps.forEach((gap, i) => {
-    address += gap * 4;
-    for (const end = address + lengths[i] * 4; address < end; position++) {
-      for (let place = 0; place < 4; place++) memory[address++] = data[position + place * words];
-    }
+    address += gap;
+    memory.set(data.subarray(position, (position += lengths[i])), address);
+    address += lengths[i];
   });
   return address;
 }
