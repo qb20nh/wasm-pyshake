@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { freeze, guard, READ, readData, reserve, WRITTEN, WRITTEN_AT_START } from "../../src/wasm_pyshake/guard.js";
 import { dataNotes, prepareData, restorer } from "../../src/wasm_pyshake/runtime/exact.js";
+import { safeReads } from "../../src/wasm_pyshake/checked.js";
 import { trace } from "../../src/wasm_pyshake/trace.js";
 import { assemble, skip } from "./assemble.js";
 
@@ -167,4 +168,27 @@ test("after a call, memory is as before in all places that the program can read"
   restore(saved.length + 10);
   assert.deepEqual(bytes().slice(notes.first, notes.changes + notes.parts + 10), Uint8Array.from([...saved.subarray(notes.first), ...new Array(10).fill(0)]));
   stops(() => f(60)); // The value that the first call wrote is gone.
+});
+
+test("reads that are certain to be there are not checked, and all others are", { skip }, () => {
+  const wasm = assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "abcdefgh") (data (i32.const 60) "\\00\\04\\00\\00")
+    (func (export "f") (param $x i32) (param $other i32) (result i32) (local $sum i32)
+      (local.set $sum (i32.load8_u offset=1 (local.get $x)))
+      (if (local.get $other) (then (local.set $x (local.get $other))) (else (local.set $sum (i32.load8_u offset=1 (local.get $x)))))
+      (local.set $sum (i32.add (local.get $sum) (i32.load8_u offset=1 (local.get $x))))
+      (loop $again
+        (local.set $sum (i32.add (local.get $sum) (i32.load8_u offset=1 (local.get $x))))
+        (local.set $x (i32.add (local.get $x) (i32.const 1)))
+        (br_if $again (i32.lt_u (local.get $x) (i32.const 18))))
+      (i32.add (local.get $sum) (i32.load8_u (i32.const 17)))))`);
+  // The second read is certain. The one after the branches and the one in the loop are not.
+  assert.equal(safeReads(wasm, 65536, (address) => address === 17).size, 2);
+  const roomy = reserve(wasm, BREAK);
+  const notes = new Uint8Array(64).fill(READ, 17, 19).fill(READ, 60);
+  const module = new WebAssembly.Module(guard(roomy, notes));
+  const { memory, f } = new WebAssembly.Instance(module, {}).exports;
+  prepareData(memory, dataNotes(module));
+  assert.equal(f(16, 0), start(wasm).f(16, 0));
+  stops(() => f(16, 20));
+  stops(() => f(19, 0));
 });

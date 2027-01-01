@@ -244,6 +244,35 @@ export function countFunctions(wasm) {
   return functions;
 }
 
+/** For each function of the code section, how many parameters and locals it has, and its size. */
+export function measureFunctions(wasm) {
+  const types = [], result = [];
+  mapSections(wasm, (id, body) => {
+    const reader = new Reader(body);
+    if (id === 1) {
+      for (let count = reader.unsigned(); count--; ) {
+        reader.position++;
+        const parameters = reader.unsigned();
+        reader.position += parameters;
+        const results = reader.unsigned();
+        reader.position += results;
+        types.push(parameters);
+      }
+    } else if (id === FUNCTIONS) {
+      for (let count = reader.unsigned(); count--; ) result.push({ locals: types[reader.unsigned()] });
+    } else if (id === CODE) {
+      reader.unsigned();
+      for (const item of result) {
+        item.size = reader.unsigned();
+        const end = reader.position + item.size;
+        for (let groups = reader.unsigned(); groups--; reader.position++) item.locals += reader.unsigned();
+        reader.position = end;
+      }
+    }
+  });
+  return result;
+}
+
 export function countBodies(wasm) {
   let count = 0;
   mapSections(wasm, (id, body) => void (id === CODE && (count = new Reader(body).unsigned())));
@@ -310,9 +339,10 @@ export function addFunctions(wasm, added) {
 
 /**
  * Changes instructions one by one. ``change(code, reader, start)`` returns null, or
- * bytes to put ``before`` an instruction or to use ``instead`` of it.
+ * bytes to put ``before`` an instruction or to use ``instead`` of it. ``more`` tells how
+ * many i32 locals to add to a function, given its place in the section.
  */
-export function mapInstructions(code, change) {
+export function mapInstructions(code, change, more = () => 0) {
   const reader = new Reader(code);
   const count = reader.unsigned();
   const functions = [leb(count)];
@@ -321,10 +351,17 @@ export function mapInstructions(code, change) {
     const end = reader.position + size;
     const kept = [];
     let from = reader.position;
-    for (let locals = reader.unsigned(); locals--; ) reader.skip(2);
+    const groups = reader.unsigned();
+    const own = more(index);
+    if (own) {
+      const first = reader.position;
+      for (let locals = groups; locals--; ) reader.skip(2);
+      kept.push(leb(groups + 1), code.subarray(first, reader.position), leb(own), Buffer.of(0x7f));
+      from = reader.position;
+    } else for (let locals = groups; locals--; ) reader.skip(2);
     while (reader.position < end) {
       const start = reader.position;
-      const action = change(reader.instruction(), reader, start);
+      const action = change(reader.instruction(), reader, start, index);
       if (!action) continue;
       kept.push(code.subarray(from, start), action.before ?? action.instead);
       from = action.before ? start : reader.position;

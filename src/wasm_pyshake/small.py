@@ -33,6 +33,10 @@ OPTIMISE = ["--mvp-features", *(f"--enable-{name}" for name in FEATURES), "-g"]
 REPORTERS = {"pyshake_stop", "pyshake_left_out"}
 # How often to look for more unused code, which each optimisation can uncover.
 PASSES = 3
+# The stack comes first in memory, and its far end is never used. So no address is near zero,
+# and a small constant that is added to one can go into the instruction that uses it.
+MERGED = ["--low-memory-unused", "--optimize-added-constants-propagate", "-Oz"]
+REBUILT = ["--flatten", "--rereloop", "-Oz", "-Oz"]
 # How often to look for what else the inputs need, and how many of them look first.
 ATTEMPTS = 200
 SCOUTS = 16
@@ -272,7 +276,7 @@ class SmallBuild:
             blocks.prune(folder / "stripped.wasm")
             # The optimiser moves and joins blocks, so the last pass goes without it.
             if number < PASSES - 1:
-                self._optimise("stripped.wasm", "runtime.wasm", "-Oz")
+                self._make_smallest("stripped.wasm", "runtime.wasm")
         used, stores, found = notes(folder, "stripped.wasm", None, self.inputs)
         self._expect_same(found.outcomes)
         (folder / "used").write_bytes(used + stores)
@@ -342,6 +346,12 @@ class SmallBuild:
     def run_whole(self, inputs: list[dict]) -> list[Outcome]:
         """The same with everything that there is, before anything was left out."""
         return run(self.folder, ("whole.wasm", "full.bin"), inputs).outcomes
+
+    def _make_smallest(self, source: str, target: str) -> None:
+        try:
+            self._optimise(source, target, *MERGED, *REBUILT)
+        except SystemExit:  # Binaryen cannot rebuild functions that catch exceptions of C++.
+            self._optimise(source, target, *MERGED)
 
     def _optimise(self, source: str, target: str, *level: str) -> None:
         paths = [self.folder / source, "-o", self.folder / target]

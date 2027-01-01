@@ -353,3 +353,19 @@ def test_an_exact_build_warms_up_unless_the_program_remembers_its_calls(toolchai
     assert bool(small.warm) == warm
     assert [o.result for o in small.run([{"x": 2}] * 3, full=False)] == (["acaaca"] * 3 if warm else ["1"] * 3)
     assert small.audit().unused_data == 0
+
+
+@pytest.mark.parametrize("catches", [False, True])
+def test_constants_are_joined_also_in_programs_that_catch_exceptions(toolchain, tmp_path, catches):
+    read = "(i32.load8_u (i32.add (i32.shl (local.get $x) (i32.const 2)) (i32.const 400)))"
+    if catches:
+        read = f"(try (result i32) (do (call $other) {read}) (catch_all (i32.const 7)))"
+    (tmp_path / "in.wat").write_text(
+        '(module (import "a" "b" (func $other)) (memory (export "memory") 1)'
+        f' (func (export "f") (param $x i32) (result i32) {read}))'
+    )
+    small = object.__new__(SmallBuild)
+    small.toolchain, small.folder = toolchain, tmp_path
+    small._make_smallest("in.wat", "out.wasm")
+    toolchain.run("wasm-dis", "--all-features", tmp_path / "out.wasm", "-o", tmp_path / "out.wat", log="wasm-dis")
+    assert "offset=400" in (tmp_path / "out.wat").read_text()

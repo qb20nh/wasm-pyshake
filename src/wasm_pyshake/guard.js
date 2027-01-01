@@ -28,7 +28,8 @@
 // and to open files, of which there are none.
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { addFunctions, countBodies, countFunctions, findFunction, leb, LOADS, mapInstructions, mapSections, Reader, replaceBody, signed } from "./blocks.js";
+import { addFunctions, countBodies, countFunctions, findFunction, leb, LOADS, mapInstructions, mapSections, measureFunctions, Reader, replaceBody, signed } from "./blocks.js";
+import { safeReads } from "./checked.js";
 import { unpack } from "./runtime/exact.js";
 import { isCopy, isFill, STORES } from "./trace.js";
 
@@ -208,6 +209,11 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   // Any byte that is zero can be in these too, which joins many short ranges.
   const zero = ranges(memory.length, (i) => i >= start && (written(i) || (!memory[i] && used[i] !== READ)), written);
 
+  // ``start`` is a little before the data.
+  const there = (i) => i < start || used[i] === READ || (i < memory.length && written(i));
+  const present = (address, size) => address + size <= memory.length && [...Array(size).keys()].every((i) => there(address + i));
+  const safe = safeReads(wasm, Math.ceil((start + EDGE) / PAGE) * PAGE, present);
+  const sizes = measureFunctions(wasm);
   const functions = countFunctions(wasm);
   const added = [];
   const made = new Map();
@@ -215,25 +221,10 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   // The address, or the end of the shadow if it is outside the data. This has no
   // branch, so all of it runs, and nothing in it depends on guesses of the processor.
   const place = (address, local) => [
-    ...address, 0x41, ...signed(start), 0x6b, 0x22, local, // address - start
+    ...address, 0x41, ...signed(start), 0x6b, 0x22, ...leb(local), // address - start
     0x41, ...signed(size), // the end
-    0x20, local, 0x41, ...signed(size), 0x49, 0x1b, // select, if below the end
+    0x20, ...leb(local), 0x41, ...signed(size), 0x49, 0x1b, // select, if below the end
   ];
-  const checked = (code, offset) => {
-    const name = `${code} ${offset}`;
-    if (!made.has(name)) {
-      made.set(name, functions + added.length);
-      const [load, wide] = SHADOW_LOAD[LOADS[code]];
-      const address = offset ? [...get, 0x41, ...signed(offset), 0x6a] : get;
-      added.push({ parameters: [I32], results: [resultOf(code)], locals: [[1, I32]], body: [
-        ...place(address, 1), load, 0, ...leb(first),
-        ...(wide ? [0x50, 0x45] : []), // is it not zero?
-        0x04, 0x40, 0x00, 0x0b,
-        ...get, code, 0, ...leb(offset),
-      ] });
-    }
-    return made.get(name);
-  };
   const once = (name, make) => {
     if (!made.has(name)) made.set(name, functions + added.push(make()) - 1);
     return made.get(name);
@@ -264,11 +255,19 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     ] }));
   let copy;
   let store = 0;
-  const change = (code, reader, at) => {
+  const change = (code, reader, at, index) => {
     if (code in LOADS) {
+      if (safe.has(at)) return null;
       const inner = new Reader(reader.bytes, at + 1);
       inner.unsigned();
-      return { instead: Buffer.from([0x10, ...leb(checked(code, inner.unsigned()))]) };
+      const offset = inner.unsigned();
+      // This is not a call, as that would cost as much as the check itself.
+      const own = sizes[index].locals;
+      const [load, wide] = SHADOW_LOAD[LOADS[code]];
+      return { instead: Buffer.from([
+        ...place([0x22, ...leb(own), ...(offset ? [0x41, ...signed(offset), 0x6a] : [])], own + 1), load, 0, ...leb(first),
+        ...(wide ? [0x50, 0x45] : []), 0x04, 0x40, 0x00, 0x0b, 0x20, ...leb(own), code, 0, ...leb(offset),
+      ]) };
     }
     if (code in STORES) {
       if (!stores[store++]) return null;
@@ -294,7 +293,7 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     }
     return null;
   };
-  const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change) : body)), added);
+  const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change, () => 2) : body)), added);
   return Buffer.concat([
     mapSections(guarded, (id, body) => (isRoom(id, body) || id === 11 || id === 12 ? null : body)),
     section(PACKED, pack(data)),
