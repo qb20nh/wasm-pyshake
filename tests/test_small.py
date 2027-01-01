@@ -2,7 +2,6 @@
 
 import json
 import re
-import subprocess
 
 import pytest
 
@@ -260,14 +259,7 @@ def test_an_exact_build_has_no_unused_code_and_data(exact):
 
 
 def test_an_exact_build_has_nothing_that_only_the_start_needs(exact):
-    folder = exact.folder
-    subprocess.run(["node", "--input-type=module", "-e", f"""
-        import {{ readFileSync, writeFileSync }} from "node:fs";
-        import {{ countFunctions }} from "{blocks.SCRIPT}";
-        const count = (name) => countFunctions(readFileSync(`{folder}/${{name}}`));
-        writeFileSync("{folder}/counts", JSON.stringify([count("started.wasm"), count("runtime.wasm")]));
-    """], check=True)  # fmt: skip
-    everything, left = json.loads((folder / "counts").read_text())
+    everything, left = (len(blocks.owners(exact.folder / name)) for name in ("started.wasm", "runtime.wasm"))
     assert left < everything / 10
     assert exact.finished == ("runtime.wasm", None)
     small = (exact.folder / "runtime.wasm").stat().st_size
