@@ -11,14 +11,14 @@ from wasm_pyshake.audit import Audit
 from wasm_pyshake.build import Result
 
 # What a browser loads first, and what it loads when code is missing.
-FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "instance.js", "exact.js", "marshal.js", "services.js", "webp.js", "files.js", "files.json"]
+FIRST = ["runtime.wasm", "app.bin", "runtime.mjs", "python.js", "files.json"]
 # The share of inputs that needs the full build from which the small one is of little use.
 MANY = 0.1
 FALLBACK = ["full.wasm", "full.bin"]
 
 
 def write_report(
-    folder: Path, result: Result, reflection: list[str], absent: set[str], modules: int, audit: Audit
+    folder: Path, result: Result, reflection: list[str], absent: set[str], modules: int, audit: Audit, exact: bool = False
 ) -> str:
     """Write report.json and report.txt, and return the text."""
     sizes = {
@@ -26,8 +26,9 @@ def write_report(
         for name in [*FIRST, *FALLBACK]
         if (folder / name).exists()
     }
-    first = sum(sizes.get(name, 0) for name in FIRST)
-    fallback = sum(sizes.get(name, 0) for name in FALLBACK)
+    later = [*FALLBACK, *(["runtime.mjs"] if exact else [])]
+    first = sum(sizes.get(name, 0) for name in FIRST if name not in later)
+    fallback = sum(sizes.get(name, 0) for name in later)
     data = {
         "sizes": sizes,
         "first_download": first,

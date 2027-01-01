@@ -1,7 +1,7 @@
 // Makes a file that has only the data that a program read, and that notices when
 // the program reads anything else.
 //
-//   node guard.js freeze <in> <out> <break> <memory>
+//   node guard.js freeze <in> <out> <break> <memory> <runtime.mjs>
 //   node guard.js guard <in> <out> <used>
 //
 // First, ``freeze`` puts the memory that the program has after it started into the file.
@@ -118,7 +118,7 @@ const withPages = (body, change) => {
 };
 
 /** The file with this memory, and without the code that sets memory up. */
-export function freeze(wasm, memory) {
+export function freeze(wasm, memory, glue) {
   const start = findFunction(wasm, "__wasm_call_ctors");
   const data = inFewPieces(memory);
   const imported = countFunctions(wasm) - countBodies(wasm);
@@ -127,9 +127,44 @@ export function freeze(wasm, memory) {
     // Notes of the linker. They would be wrong now.
     if (id === 0 && /^(linking|reloc\.|\.debug)/.test(body.subarray(1, 1 + body[0]))) return null;
     if (id === 10) return replaceBody(body, start - imported, Buffer.of(0, 0x0b));
+    if (id === 2 && glue) return renamed(body, importNames(glue));
+    if (id === 7 && glue) return renamed(body, exportNames(glue), CALLED);
     return id === 11 ? data.body : id === 12 ? leb(data.count) : body;
   });
   return Buffer.concat([frozen, custom(STARTED, {})]);
+}
+
+// All that frozen.js and instance.js call.
+const CALLED = ["memory", "malloc", "call", "result_data", "result_size", "heap_end", "missing_name"];
+// runtime.mjs has the short names that Emscripten gave to everything.
+const importNames = (glue) =>
+  new Map([...glue.match(/wasmImports=\{([^}]*)\}/)[1].matchAll(/([\w$]+):_(\w+)/g)].map(([, short, name]) => [short, name]));
+const exportNames = (glue) =>
+  new Map([
+    ...[...glue.matchAll(/Module\["_(\w+)"\]=wasmExports\["([\w$]+)"\]/g)].map(([, name, short]) => [short, name]),
+    [glue.match(/wasmMemory=wasmExports\["([\w$]+)"\]/)[1], "memory"],
+  ]);
+
+/** An import or export section with other names, and only ``wanted`` ones. */
+function renamed(body, names, wanted) {
+  const reader = new Reader(body);
+  const text = () => {
+    const size = reader.unsigned();
+    return body.subarray(reader.position, (reader.position += size)).toString();
+  };
+  const write = (value) => Buffer.concat([leb(value.length), Buffer.from(value)]);
+  const kept = [];
+  for (let count = reader.unsigned(); count--; ) {
+    const module = wanted ? Buffer.alloc(0) : write(text());
+    const short = text();
+    const start = reader.position++;
+    if (!wanted && body[start] === 4) reader.position++; // a tag
+    reader.skip();
+    const name = names.get(short);
+    if (wanted ? wanted.includes(name) : true) kept.push(Buffer.concat([module, write(name ?? short), body.subarray(start, reader.position)]));
+  }
+  if (wanted && kept.length !== wanted.length) throw new Error("runtime.mjs does not have all names");
+  return Buffer.concat([leb(kept.length), ...kept]);
 }
 
 /** Move what the program uses while it runs up, to make room for a shadow of its data. */
@@ -302,7 +337,7 @@ export function writeData(memory, gap = 1) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [mode, input, output, last, memory] = process.argv.slice(2);
+  const [mode, input, output, last, memory, glue] = process.argv.slice(2);
   const wasm = readFileSync(input);
-  writeFileSync(output, mode === "freeze" ? reserve(freeze(wasm, readFileSync(memory)), Number(last)) : guard(wasm, readFileSync(last)));
+  writeFileSync(output, mode === "freeze" ? reserve(freeze(wasm, readFileSync(memory), readFileSync(glue, "utf8")), Number(last)) : guard(wasm, readFileSync(last)));
 }

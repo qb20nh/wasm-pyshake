@@ -298,7 +298,7 @@ class SmallBuild:
         start = int.from_bytes(data_of(whole.read_bytes())[place : place + 4], "little")
         clear_freed(image, first_block(image, start))
         memory.write_bytes(image)
-        self._guard("freeze", whole.name, "started.wasm", place, memory)
+        self._guard("freeze", whole.name, "started.wasm", place, memory, folder / "runtime.mjs")
 
     def _feed(self, used: bytes, stores: bytes) -> None:
         """Look for more data that inputs read, with many of them.

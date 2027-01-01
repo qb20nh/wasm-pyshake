@@ -1,5 +1,6 @@
 // One running interpreter.
 import { dataNotes, prepareData, restorer } from "./exact.js";
+import { startFrozen } from "./frozen.js";
 
 const TEXT = 1;
 const ERROR = 2;
@@ -86,21 +87,26 @@ export async function startInstance(createModule, wasm, app, record = false, sta
       }
     };
   }
-  const module = await new Promise((resolve, reject) => {
+  const started = WebAssembly.Module.customSections(wasm, "pyshake.started").length;
+  const prepare = (found) => {
+    exports = found;
+    const notes = dataNotes(wasm);
+    if (notes) prepareData(Object.values(exports).find((item) => item instanceof WebAssembly.Memory), notes);
+  };
+  const createOther = () => new Promise((resolve, reject) => {
     createModule({
       printErr: (line) => lines.push(line),
       services,
       instantiateWasm(imports, done) {
         WebAssembly.instantiate(wasm, imports).then((instance) => {
-          exports = instance.exports;
-          const notes = dataNotes(wasm);
-          if (notes) prepareData(Object.values(exports).find((item) => item instanceof WebAssembly.Memory), notes);
+          prepare(instance.exports);
           done(instance);
         }, reject);
         return {};
       },
     }).then(resolve, reject);
   });
+  const module = started ? await startFrozen(wasm, services, prepare) : await createOther();
   const place = (bytes) => {
     const address = module._malloc(bytes.length || 1);
     module.HEAPU8.set(bytes, address);
@@ -139,7 +145,6 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   if (record) module._record_functions();
   session.begin(() => module.HEAPU8.buffer);
   // Python reads its code from here for as long as it runs. A frozen build already has it running.
-  const started = WebAssembly.Module.customSections(wasm, "pyshake.started").length;
   if (!started && guard(() => module._start_python(place(app))) === ERROR) {
     const error = lines.length ? new Error(lines.join("\n")) : failure();
     if (record) error.ran = functionsRan();

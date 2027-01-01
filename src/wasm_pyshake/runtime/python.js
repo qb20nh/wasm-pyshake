@@ -114,7 +114,8 @@ export async function loadPython(base, { full = true } = {}) {
     ]);
     return { wasm: module, app: app && new Uint8Array(code) };
   };
-  const { default: createModule } = await import(url("runtime.mjs"));
+  const glue = import(url("runtime.mjs"));
+  const createModule = async (options) => (await glue).default(options);
   return createPython({
     createModule,
     small: load("runtime.wasm", "app.bin"),

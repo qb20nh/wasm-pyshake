@@ -14,8 +14,9 @@ from wasm_pyshake.build import Settings, improve
 from wasm_pyshake.entry import load_entry
 from wasm_pyshake.inputs import Sampler
 from wasm_pyshake.link import RUNTIME
-from wasm_pyshake.recipes import Recipe, replace_once, matplotlib, numpy, opencv, pandas, pillow, scipy, sklearn
+from wasm_pyshake.recipes import Recipe, matplotlib, numpy, opencv, pandas, pillow, scipy, sklearn
 from wasm_pyshake.report import FALLBACK, FIRST, write_report
+from wasm_pyshake.script import bundle
 from wasm_pyshake.small import SmallBuild
 from wasm_pyshake.toolchain import Toolchain
 from wasm_pyshake.verify import Corpus, check_deterministic
@@ -94,26 +95,23 @@ def run_build(options: argparse.Namespace) -> None:
 
     out = options.out
     out.mkdir(parents=True, exist_ok=True)
-    for name in [*FIRST, *FALLBACK, "names.json"]:
+    for name in [*FIRST, *FALLBACK, *OLD]:
         (out / name).unlink(missing_ok=True)
-        if name in ("webp.js", "files.js", "files.json"):
-            continue
-        if name == "app.bin" and options.exact:
-            continue  # It already runs in runtime.wasm.
-        source = next((f / name for f in (build, RUNTIME) if (f / name).exists()), None)
-        if source and not (options.mode == "strip" and name in FALLBACK):
-            shutil.copyfile(source, out / name)
-    if options.exact:
-        loader = (out / "python.js").read_text()
-        (out / "python.js").write_text(replace_once(loader, 'load("runtime.wasm", "app.bin")', 'load("runtime.wasm")'))
-    write_services(out, "webp" in options.browser, whole.files, small.files)
+        # A frozen program does not need its Python code any more.
+        if (build / name).exists() and name != "files.json" and not (options.exact and name == "app.bin"):
+            if not (options.mode == "strip" and name in ("full.wasm", "full.bin")):
+                shutil.copyfile(build / name, out / name)
+    services = write_services(out, "webp" in options.browser, whole.files, small.files)
+    later = {'const glue = import(url("runtime.mjs"));\n': "", "await glue)": 'await import(url("runtime.mjs")))', 'load("runtime.wasm", "app.bin")': 'load("runtime.wasm")'}
+    script = bundle(toolchain, RUNTIME / "python.js", {"services.js": services}, later if options.exact else {})
+    (out / "python.js").write_text(script)
     shaken = small.shaken
     print()
-    print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules), small.audit()), end="")
+    print(write_report(out, result, shaken.reflection, whole.absent, len(shaken.modules), small.audit(), options.exact), end="")
 
 
-def write_services(out: Path, webp: bool, files: dict[str, Path], first: set[str]) -> None:
-    """Write what the browser does for this build, and the data files of its packages.
+def write_services(out: Path, webp: bool, files: dict[str, Path], first: set[str]) -> str:
+    """Write the data files of the packages. Returns services.js, which tells what the browser does.
 
     Args:
         first: files that measured inputs opened. Each call may need them.
@@ -133,13 +131,14 @@ def write_services(out: Path, webp: bool, files: dict[str, Path], first: set[str
         lines.append('import { createSession as webp } from "./webp.js";')
         sessions.append("full ? undefined : webp()")
     if not sessions:
-        return
+        return (RUNTIME / "services.js").read_text()
     lines.append('import { combine } from "./instance.js";')
     lines.append(f"export const createSession = (base, full) => combine([{', '.join(sessions)}]);")
-    (out / "services.js").write_text("\n".join(lines) + "\n")
-    for name, wanted in (("files.js", files), ("webp.js", webp)):
-        if wanted:
-            shutil.copyfile(RUNTIME / name, out / name)
+    return "\n".join(lines) + "\n"
+
+
+# Files that earlier versions wrote.
+OLD = ["names.json", "instance.js", "exact.js", "marshal.js", "services.js", "webp.js", "files.js"]
 
 
 def main() -> None:
