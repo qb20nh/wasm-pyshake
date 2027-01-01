@@ -803,3 +803,61 @@ def test_typed_dictionaries_become_dictionaries_whatever_typing_is_called():
         def run(x): return t.cast(D, D(a=x))
     """, 1)
     assert "typing" not in result.modules
+
+
+def test_very_deep_expressions():
+    from wasm_pyshake.bundle import pack
+
+    source = "def run(x): return " + " + ".join(["x"] * 1500) + "\n"
+    result = shaken(source)
+    assert sum(isinstance(node, ast.BinOp) for node in ast.walk(result.modules["app"])) == 1499
+    assert pack(("app", "run"), result.modules, result.packages)
+
+
+def test_modules_keep_what_makes_their_names_on_demand():
+    # From another module, and not as a value: nothing mentions the function.
+    assert_same("from lazy import inner\ndef run(x): return inner.VALUE, inner.here", 1, **{
+        "lazy": "",
+        "lazy.inner": "import string\nhere = 1\ndef __getattr__(name):\n    if name == 'VALUE': return string.digits\n    raise AttributeError(name)\n",
+    })  # fmt: skip
+
+
+REGISTRIES = {
+    "dictionary": ("table = {}\ndef keep(f):\n    table[f.__name__] = f\n    return f\n", "@keep", "table"),
+    "class attribute": ("class Box: table = {}\ndef keep(f):\n    Box.table[f.__name__] = f, True\n    return f\n", "@keep", "Box.table"),
+    "with arguments": ("table = {}\ndef keep(key):\n    def inner(f):\n        table.setdefault(key, f)\n        return f\n    return inner\n", "@keep('one')", "table"),
+    "list": ("table = []\ndef keep(f):\n    table.append(f.__name__)\n    return f\n", "@keep", "table"),
+    "attribute of a class": ("class Box: pass\ndef keep(f):\n    setattr(Box, f.__name__, f)\n    return f\n", "@keep", "[n for n in dir(Box) if n[0] != '_']"),
+    "object": ("class App:\n    def __init__(self): self.table = {}\n    def route(self, path):\n        def inner(f):\n            self.table[path] = f\n            return f\n        return inner\napp = App()\n", "@app.route('/')", "app.table"),
+}
+
+
+@pytest.mark.parametrize("kind", REGISTRIES)
+@pytest.mark.parametrize("apart", [False, True])
+def test_functions_that_a_decorator_registers_stay(kind, apart):
+    tools, decorator, table = REGISTRIES[kind]
+    hidden = f"{decorator}\ndef hidden(): return 1\n"
+    run = f"def run(x): return len({table}), sorted({table})\n"
+    if apart:
+        assert_same(f"import plugins\nfrom tools import *\n{run}", 1, tools=tools, plugins=f"from tools import *\n{hidden}")
+    else:
+        assert_same(tools + hidden + run, 1)
+
+
+def test_functions_go_if_nobody_looks_where_they_are_registered():
+    tools, decorator, _ = REGISTRIES["dictionary"]
+    result = assert_same(f"{tools}{decorator}\ndef hidden(): return 1\n{decorator}\ndef used(): return 2\ndef run(x): return used()\n", 1)
+    assert "hidden" in result.removed
+
+
+def test_single_dispatch_keeps_its_versions():
+    assert_same("""
+        import functools
+        @functools.singledispatch
+        def show(x): return "other"
+        @show.register
+        def _(x: int): return "number"
+        @show.register(str)
+        def _text(x): return "text"
+        def run(x): return show(x), show("a"), show(1.5)
+    """, 1)

@@ -22,6 +22,9 @@ sklearn = [
 cv2 = [
     "cmake", "cython>=3.1", "ninja", "numpy==2.6.0", "opencv-python-headless==5.1.0.*",
 ]
+pandas = [
+    "cython>=3.1", "meson>=1.5", "meson-python", "ninja", "numpy==2.6.0", "pandas==3.1.2", "versioneer[toml]",
+]
 PIL = ["pillow==12.2.0"]
 numpy = ["cython>=3.1", "meson>=1.5", "ninja", "numpy==2.6.0"]
 

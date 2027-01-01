@@ -79,29 +79,38 @@ class Module:
     scope: dict[str, list[ast.stmt]] = field(default_factory=partial(defaultdict, list))
     always: list[ast.stmt] = field(default_factory=list)
     stars: list[str] = field(default_factory=list)
+    # Functions and classes with decorators, which can register them somewhere.
+    decorated: list[ast.stmt] = field(default_factory=list)
 
 
 def is_standard(module: str) -> bool:
     return module.split(".")[0] in sys.stdlib_module_names or module == IMPORTLIB
 
 
-def without_collector(function):
-    """Millions of small objects are made and all stay, so looking for unused ones only takes time."""
+# A long sum in Python code is as deep as it is long.
+DEPTH = 50_000
+
+
+def for_large_trees(function):
+    """Millions of small objects are made and all stay, so looking for unused ones only takes
+    time. And some of them are deep inside each other."""
 
     @wraps(function)
     def wrapped(*args, **kwargs):
-        if not gc.isenabled():
-            return function(*args, **kwargs)
+        collects, depth = gc.isenabled(), sys.getrecursionlimit()
         gc.disable()
+        sys.setrecursionlimit(max(DEPTH, depth))
         try:
             return function(*args, **kwargs)
         finally:
-            gc.enable()
+            sys.setrecursionlimit(depth)
+            if collects:
+                gc.enable()
 
     return wrapped
 
 
-@without_collector
+@for_large_trees
 def shake(
     roots: list[tuple[str, str]],
     sources: dict[str, str],
@@ -410,10 +419,49 @@ def subject(item: ast.stmt) -> str | None:
     return None
 
 
+# Methods that put something into an object.
+FILLS = {"add", "append", "appendleft", "extend", "insert", "register", "setdefault", "update", "__setitem__", "__setattr__"}
+
+
+def registries(definition: ast.stmt) -> set[str]:
+    """Names of the objects from outside that a decorator puts something into.
+
+    Such as ``table`` in ``def keep(f): table[f.__name__] = f; return f``.
+    """
+    own = {node.arg for node in ast.walk(definition) if isinstance(node, ast.arg)}
+    own |= {node.id for node in ast.walk(definition) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    own |= {node.name for node in ast.walk(definition) if isinstance(node, FUNCTIONS) and node is not definition}
+    found = set()
+
+    def changes(target: ast.expr) -> None:
+        name = target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else None
+        root = target
+        while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+            root = root.func if isinstance(root, ast.Call) else root.value
+        if name and isinstance(root, ast.Name) and root.id not in own:
+            found.add(name)
+
+    for node in ast.walk(definition):
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Subscript):
+                    changes(target.value)
+                elif isinstance(target, ast.Attribute):
+                    changes(target.value)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in FILLS:
+                changes(node.func.value)
+            elif isinstance(node.func, ast.Name) and node.func.id == "setattr" and node.args:
+                changes(node.args[0])
+    return found
+
+
 def index(module: Module, body: list[ast.stmt]) -> None:
     for item in body:
         if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
             module.scope[item.name].append(item)
+            if item.decorator_list:
+                module.decorated.append(item)
         elif isinstance(item, (ast.Import, ast.ImportFrom)):
             (alias,) = item.names
             if alias.name == "*":
@@ -555,6 +603,13 @@ class Shaker:
         self.names: Set[str] = frozenset()
         self.reflection: set[tuple[str, int, str]] = set()
         self.reads: set[str] = set()  # attributes that the program itself reads
+        # Statements that stay if a name of a module does, and those names.
+        self.followers: dict[tuple[str, str], list] = defaultdict(list)
+        self.used: set[tuple[str, str]] = set()
+        # Statements that stay if something other than a decorator mentions a name.
+        self.registered: dict[str, list] = defaultdict(list)
+        self.mentions: dict[str, set[int]] = defaultdict(set)
+        self.decorators: set[int] = set()  # ids of all nodes in the ones that register
 
     # Finding what is reachable
 
@@ -594,12 +649,15 @@ class Shaker:
             return
         self.live_modules.add(name)
         self.reasons[name] = self.current
-        for item in module.always:
+        # Python calls ``__getattr__`` for any name that the module does not have.
+        for item in [*module.always, *module.scope.get("__getattr__", [])]:
             self._keep(item, module)
         if self.modules.options.annotations and any(
             isinstance(item, ast.ImportFrom) and item.module == "__future__" for item in module.tree.body
         ):
             self.use_name(self.modules["__future__"], "annotations")
+        for item in module.decorated:
+            self._follow_decorators(item, module)
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -609,6 +667,10 @@ class Shaker:
 
     def use_name(self, module: Module, name: str) -> None:
         self.use_module(module.name)
+        if (module.name, name) not in self.used:
+            self.used.add((module.name, name))
+            for item, place in self.followers.pop((module.name, name), []):
+                self._keep(item, place)
         for item in module.scope.get(name, []):
             self._keep(item, module)
         if name not in module.scope and not hasattr(builtins, name) and not is_dunder(name):
@@ -627,6 +689,65 @@ class Shaker:
             for item in items:
                 if isinstance(item, ast.Assign) and may_have_effects(item.value):
                     self._keep(item, module)
+
+    def _definition(self, module: Module, name: str, seen: Set[str] = frozenset()) -> tuple[Module, str] | None:
+        """The module that really defines a name which ``module`` can have from another one."""
+        if module.name in seen:
+            return None
+        seen = seen | {module.name}
+        for item in module.scope.get(name, []):
+            if not isinstance(item, ast.ImportFrom):
+                return module, name
+            source = self.modules.get(absolute_name(module, item))
+            return source and self._definition(source, item.names[0].name, seen)
+        for star in module.stars:
+            if found := (source := self.modules.get(star)) and self._definition(source, name, seen):
+                return found
+        return None
+
+    def _follow_decorators(self, item: ast.stmt, module: Module) -> None:
+        """Keep what a decorator puts somewhere, if the program looks there.
+
+        Nothing needs to mention such a function. So this looks at what the decorator does,
+        or, if it is a method such as ``app.route``, at whether its object stays.
+        """
+        for decorator in item.decorator_list:
+            function = decorator.func if isinstance(decorator, ast.Call) else decorator
+            owner, name = module, getattr(function, "id", None)
+            if isinstance(function, ast.Attribute):
+                target = self._module_of(function.value, module, {})
+                root = function.value
+                while isinstance(root, (ast.Attribute, ast.Call)):
+                    root = root.func if isinstance(root, ast.Call) else root.value
+                if target is None and isinstance(root, ast.Name):
+                    if found := self._definition(module, root.id):
+                        key = (found[0].name, found[1])
+                        if key in self.used:
+                            self._keep(item, module)
+                        else:
+                            self.followers[key].append((item, module))
+                    continue
+                owner, name = self.modules.get(target), function.attr
+            found = owner and name and self._definition(owner, name)
+            if not found:
+                continue
+            for definition in found[0].scope[found[1]]:
+                if not isinstance(definition, (*FUNCTIONS, ast.ClassDef)):
+                    continue
+                if places := registries(definition):
+                    self.decorators |= {id(node) for node in ast.walk(definition)}
+                for place in places:
+                    if self.mentions[place] - self.decorators:
+                        self._keep(item, module)
+                    else:
+                        self.registered[place].append((item, module))
+
+    def _mention(self, node: ast.Name | ast.Attribute) -> None:
+        name = node.id if isinstance(node, ast.Name) else node.attr
+        self.mentions[name].add(id(node))
+        if name in self.registered and id(node) not in self.decorators:
+            for item, module in self.registered.pop(name):
+                self._keep(item, module)
 
     def use_attribute(self, name: str) -> None:
         if name in self.attributes:
@@ -699,6 +820,8 @@ class Shaker:
     def _visit(self, node: ast.AST, module: Module, local: dict[str, str | None]) -> None:
         """Follow the references in ``node``. ``local`` maps the names of the
         enclosing functions to the module they stand for, or to None."""
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            self._mention(node)
         self._note(node, module, local)
         if isinstance(node, (ast.If, ast.Try)) and any(node is item for item in module.always):
             # Statements in the branches are kept or dropped one by one.

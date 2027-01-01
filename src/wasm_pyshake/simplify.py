@@ -141,7 +141,9 @@ class Simplify(ast.NodeTransformer):
         node.body = node.body[len(described) :]
         self.generic_visit(node)
         node.body = described + node.body
-        if not self.options.annotations:
+        # ``@show.register`` takes the type from the function.
+        typed = any(isinstance(item, ast.Attribute) and item.attr == "register" for item in node.decorator_list)
+        if not self.options.annotations and not typed:
             node.returns = None
             for argument in ast.walk(node.args):
                 if isinstance(argument, ast.arg):

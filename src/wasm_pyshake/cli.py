@@ -14,7 +14,7 @@ from wasm_pyshake.build import Settings, improve
 from wasm_pyshake.entry import load_entry
 from wasm_pyshake.inputs import Sampler
 from wasm_pyshake.link import RUNTIME
-from wasm_pyshake.recipes import Recipe, matplotlib, numpy, opencv, pillow, scipy, sklearn
+from wasm_pyshake.recipes import Recipe, matplotlib, numpy, opencv, pandas, pillow, scipy, sklearn
 from wasm_pyshake.report import FALLBACK, FIRST, write_report
 from wasm_pyshake.small import SmallBuild
 from wasm_pyshake.toolchain import Toolchain
@@ -23,7 +23,7 @@ from wasm_pyshake.whole import build_whole, package_folder
 
 RECIPES = {
     recipe.name: recipe
-    for recipe in [numpy.RECIPE, opencv.RECIPE, pillow.RECIPE, scipy.RECIPE, sklearn.RECIPE, *matplotlib.RECIPES]
+    for recipe in [numpy.RECIPE, opencv.RECIPE, pandas.RECIPE, pillow.RECIPE, scipy.RECIPE, sklearn.RECIPE, *matplotlib.RECIPES]
 }
 
 

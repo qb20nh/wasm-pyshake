@@ -11,7 +11,7 @@ from collections.abc import Set
 from pathlib import Path
 from types import CodeType
 
-from wasm_pyshake.shake import IMPORTLIB, is_standard
+from wasm_pyshake.shake import IMPORTLIB, for_large_trees, is_standard
 
 # Folders of the standard library that no program needs.
 IGNORED = {"test", "idlelib", "site-packages", "lib-dynload", "turtledemo", "ensurepip", "config"}
@@ -159,6 +159,7 @@ def without_line_tables(code: CodeType) -> CodeType:
     return code.replace(co_consts=constants, co_linetable=b"")
 
 
+@for_large_trees
 def pack(
     entry: tuple[str, str],
     modules: dict[str, ast.Module],
