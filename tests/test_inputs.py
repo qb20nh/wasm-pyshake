@@ -99,3 +99,9 @@ def test_inputs_have_the_form_in_which_javascript_sends_them():
 def test_the_simplest_wrong_input_has_that_form_too():
     entry = Entry("app", "run", None, {"x": st.tuples(st.integers(0, 9))})
     assert smallest(entry, lambda kwargs: kwargs["x"][0] > 3, {"x": [9]}) == {"x": [4]}
+
+
+def test_each_character_can_also_start_a_text():
+    sampler = Sampler(Entry("app", "run", None, {"texts": st.lists(st.text(st.characters(max_codepoint=0x1FF), max_size=9), max_size=3)}))
+    first = {text[0] for value in sampler.sweeping(each=True) for text in value["texts"] if text}
+    assert first >= {chr(n) for n in range(0x200)}

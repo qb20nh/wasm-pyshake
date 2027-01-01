@@ -6,12 +6,12 @@ import json
 import subprocess
 import time
 from collections.abc import Iterable, Iterator
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import islice
 from pathlib import Path
 
 from wasm_pyshake import blocks
-from wasm_pyshake.audit import Audit, audit, marks, notes
+from wasm_pyshake.audit import READ, Audit, audit, marks, notes
 from wasm_pyshake.audit import memory as data_of
 from wasm_pyshake.bundle import pack
 from wasm_pyshake.data import Layout, clear_freed, first_block, strip_data, without_notes
@@ -42,6 +42,8 @@ ATTEMPTS = 200
 SCOUTS = 16
 # How many different calls warm up the program.
 WARM = 30
+# The table of the last lookups in types, see cpython.py: how many, and the size of one.
+LOOKUPS, LOOKUP = 4096, 12
 # How often it makes each of them. Python replaces instructions after they ran a few times.
 ROUNDS = 3
 FULL = ("full.wasm", "full.bin")
@@ -319,7 +321,17 @@ class SmallBuild:
         start = int.from_bytes(data_of(whole.read_bytes())[place : place + 4], "little")
         clear_freed(image, first_block(image, start))
         memory.write_bytes(image)
-        self._guard("freeze", whole.name, "started.wasm", place, memory, folder / "runtime.mjs", self.most)
+        table = int.from_bytes(image[(at := self.layout.find("pyshake_lookups")) : at + 4], "little")
+        freeze = partial(self._guard, "freeze", whole.name, "started.wasm", place, memory, folder / "runtime.mjs", self.most, table, table + LOOKUPS * LOOKUP)
+        freeze()
+        # Python looks at any entry of this table, as the place of a name depends on its address.
+        # Those that no call finds something in can as well be empty, which needs no data.
+        used, _, _ = notes(folder, "started.wasm", None, calls)
+        for entry in range(table, table + LOOKUPS * LOOKUP, LOOKUP):
+            if used[entry + LOOKUP - 4] != READ:  # the value, after the version and the name
+                image[entry : entry + LOOKUP] = bytes(LOOKUP)
+        memory.write_bytes(image)
+        freeze()
 
     def _feed(self, used: bytes, stores: bytes) -> bytes:
         """Look for more data that inputs read, with many of them.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Protocol
 
@@ -101,7 +101,7 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
         *islice(sampler.independent(0), settings.samples),
     ]
     count = 0
-    more = sampler.independent(-1)
+    more = chain(sampler.sweeping(each=True), sampler.independent(-1))
     for number in range(1, settings.rounds + 1):
         for generation in range(GENERATIONS):
             cases = explorer.explore(settings.seconds / GENERATIONS / 2)

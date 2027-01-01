@@ -1,6 +1,7 @@
 """Builds a program with paths that only some inputs take."""
 
 import json
+import random
 import re
 
 import pytest
@@ -288,6 +289,28 @@ def test_an_exact_build_gives_right_results_for_measured_inputs(exact):
 def test_an_exact_build_reruns_with_the_full_one_for_other_inputs(exact, way, x, result):
     (found,) = exact.run([call(way, x)], full=True)
     assert found.result == result
+
+
+def test_an_exact_build_can_look_for_names_that_no_measured_input_had(toolchain, tmp_path):
+    # Python keeps the last lookups in a table, where a name can be anywhere.
+    (tmp_path / "names_app.py").write_text("""
+class Thing:
+    def __getattr__(self, name):
+        return name[:4]
+def run(x):
+    return getattr(Thing(), f"name_{x}")
+""")
+    whole = build_whole(toolchain, Entry("names_app", "run", None, {}), [tmp_path], [], tmp_path / "out")
+    small = SmallBuild(toolchain, whole, exact=True)
+    numbers = random.Random(1).sample(range(1000, 10_000), 1200)
+    small.add([{"x": x} for x in numbers[:1000]])
+    small.measure()
+    small.write()
+    found = small.run([{"x": x} for x in numbers[1000:]], full=True)
+    assert {outcome.result for outcome in found} == {"name"}
+    assert sum(outcome.missing is not None for outcome in found) < 10
+    audit = small.audit()
+    assert (audit.unused_blocks, audit.unused_data) == (0, 0)
 
 
 def test_an_exact_build_has_enough_memory_for_all_measured_inputs(toolchain, tmp_path):

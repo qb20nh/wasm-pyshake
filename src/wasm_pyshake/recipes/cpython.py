@@ -186,7 +186,23 @@ def edits(folder: Path) -> dict[str, str]:
         "                    _PyErr_SetKeyError(sub);\n",
         "                    pyshake_missing_key(dict, sub);\n                    _PyErr_SetKeyError(sub);\n",
     )
+    # An exact build empties entries of the table with the last lookups of attributes. An empty
+    # one has no name, instead of None, so that it takes no room.
+    types = replace_once(
+        read("Objects/typeobject.c"), "        entry->name = Py_None;\n        entry->value = NULL;\n", "        entry->value = NULL;\n"
+    )
+    types = replace_once(
+        types,
+        "update_cache(entry, name, assigned_version, res);\n        Py_DECREF(old_value);\n",
+        "update_cache(entry, name, assigned_version, res);\n        Py_XDECREF(old_value);\n",
+    )
+    types += (
+        "\n__attribute__((used)) struct type_cache_entry *const pyshake_lookups ="
+        " _PyRuntime._main_interpreter.types.type_cache.hashtable;\n"
+        "_Static_assert(sizeof(struct type_cache) == 4096 * 12, \"small.py knows this\");\n"
+    )
     return {
+        "Objects/typeobject.c": types,
         "Objects/dictobject.c": dictionaries,
         "Python/generated_cases.c.h": interpreter,
         "Objects/moduleobject.c": modules,

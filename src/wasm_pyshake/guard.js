@@ -1,7 +1,7 @@
 // Makes a file that has only the data that a program read, and that notices when
 // the program reads anything else.
 //
-//   node guard.js freeze <in> <out> <break> <memory> <runtime.mjs> <most>
+//   node guard.js freeze <in> <out> <break> <memory> <runtime.mjs> <most> <from> <to>
 //   node guard.js guard <in> <out> <used>
 //
 // First, ``freeze`` puts the memory that the program has after it started into the file.
@@ -19,6 +19,9 @@
 // a byte for each instruction that writes memory: whether it replaces data that nobody
 // read. That data is missing in the new file. So these instructions also note in the
 // shadow that there is something now.
+//
+// From ``from`` to ``to`` is a table whose entries are either read as a whole or empty. An
+// empty entry is not missing: Python then looks the thing up.
 //
 // In the new file, a byte that was read has its value xor KEY, and any other one is
 // zero, so it takes no room. exact.js runs before the program: it finds the missing
@@ -173,7 +176,7 @@ function renamed(body, names, wanted) {
  * Add notes about where the data is, which later steps can make shorter. And give the program
  * all its memory at once, so that it has no use for code that asks for more.
  */
-export function locate(wasm, breakAt, most = 0) {
+export function locate(wasm, breakAt, most = 0, table = [0, 0]) {
   const memory = readData(wasm);
   const start = Math.max(0, memory.findIndex((value) => value) - EDGE) & ~7;
   const size = ((memory.length - start + 7) & ~7) + EDGE;
@@ -182,7 +185,7 @@ export function locate(wasm, breakAt, most = 0) {
   // The program must stay below this.
   const limit = Math.ceil(Math.min(MOST_MEMORY, Math.max(free + FREE, most * 2)) / PAGE) * PAGE;
   const large = mapSections(wasm, (id, body) => (id === 5 ? withSize(limit) : body));
-  return Buffer.concat([large, custom(ROOM, { start, size, limit })]);
+  return Buffer.concat([large, custom(ROOM, { start, size, limit, table })]);
 }
 
 export function guard(wasm, used, stores = used.subarray(readData(wasm).length)) {
@@ -190,7 +193,7 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   mapSections(wasm, (id, body) => {
     if (isRoom(id, body)) room = JSON.parse(body.subarray(1 + body[0]));
   });
-  const { start, size, limit } = room;
+  const { start, size, limit, table } = room;
   const memory = readData(wasm);
   if (memory.length > used.length) throw new Error("There are not enough notes for this data");
   // After the memory of the program is where changes are noted.
@@ -207,8 +210,10 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   const alsoKey = ranges(memory.length, (i) => used[i] === READ && memory[i] === key);
   // There are notes about the stack too, which is before the data.
   const written = (i) => used[i] === WRITTEN_AT_START || (used[i] === WRITTEN && !memory[i]);
+  for (let i = table[0]; i < table[1]; i++) if (memory[i] && used[i] !== READ) throw new Error("A part of the table is missing");
+  const inTable = (i) => i >= table[0] && i < table[1];
   // Any byte that is zero can be in these too, which joins many short ranges.
-  const zero = ranges(memory.length, (i) => i >= start && (written(i) || (!memory[i] && used[i] !== READ)), written);
+  const zero = ranges(memory.length, (i) => i >= start && (inTable(i) || written(i) || (!memory[i] && used[i] !== READ)), (i) => written(i) || inTable(i));
 
   // ``start`` is a little before the data.
   const there = (i) => i < start || used[i] === READ || (i < memory.length && written(i));
@@ -340,7 +345,7 @@ export function writeData(memory, gap = 1) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [mode, input, output, last, memory, glue, most] = process.argv.slice(2);
+  const [mode, input, output, last, memory, glue, most, from, to] = process.argv.slice(2);
   const wasm = readFileSync(input);
-  writeFileSync(output, mode === "freeze" ? locate(freeze(wasm, readFileSync(memory), readFileSync(glue, "utf8")), Number(last), Number(most)) : guard(wasm, readFileSync(last)));
+  writeFileSync(output, mode === "freeze" ? locate(freeze(wasm, readFileSync(memory), readFileSync(glue, "utf8")), Number(last), Number(most), [Number(from), Number(to)]) : guard(wasm, readFileSync(last)));
 }

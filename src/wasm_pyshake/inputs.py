@@ -69,10 +69,14 @@ def check(value: object) -> None:
         raise TypeError(f"An entry function cannot take a value of type {kind.__name__}")
 
 
-def windows(letters: list[str], size: int) -> Iterator[str]:
-    """Texts of this size. Each letter of ASCII starts one, and each other one is in one."""
+def windows(letters: list[str], size: int, each: bool) -> Iterator[str]:
+    """Texts of this size. Each letter of ASCII starts one, and each other one is in one.
+
+    Args:
+        each: whether the others start one too
+    """
     near, far = [c for c in letters if c < "\x80"], [c for c in letters if c >= "\x80"]
-    for own, step in (near, 1), (far, size):
+    for own, step in (near, 1), (far, 1 if each else size):
         for start in range(0, len(own), step):
             yield "".join(own[(start + i) % len(own)] for i in range(size))
 
@@ -122,11 +126,15 @@ class Sampler:
         self._test(st.tuples(*self.strategies), drawn, count)()
         return [self._named(value) for value in drawn]
 
-    def sweeping(self, attempts: int = 200) -> list[dict]:
+    def sweeping(self, attempts: int = 200, each: bool = False) -> list[dict]:
         """Inputs that have each character of the usual scripts in each place for text.
 
         A program that looks up characters in a table can work for all others without
         reading what it has for this one. So being near is not enough.
+
+        Args:
+            each: whether each character starts a text, which is short then. Programs such as
+                ``text[0].upper()`` use the object for that one.
         """
         seen = set()
         inputs = []
@@ -144,8 +152,8 @@ class Sampler:
                     continue
                 seen.add(kind)
                 letters = [chr(n) for start, end in alphabet.intervals for n in range(start, min(end + 1, CHARACTERS))]
-                size = max(least, min(most, WINDOW))
-                for text in windows(letters, size):
+                size = max(least, min(most, 2 if each else WINDOW))
+                for text in windows(letters, size, each):
                     choices = [*data.choices[:place], text, *data.choices[place + 1 :]]
                     if (value := self._draw(ConjectureData.for_choices(choices))) is not None:
                         inputs.append(value)

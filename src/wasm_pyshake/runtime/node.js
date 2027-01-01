@@ -213,8 +213,10 @@ if (memory) {
   }
   let { saved } = instance;
   const warm = readFileSync(inputs);
+  // Calls that take long go through their loops often, so few of them are enough.
+  const end = performance.now() + 20_000;
   for (let round = 0; round < settings.warm; round++) {
-    for (let position = 0; position < warm.length; ) {
+    for (let position = 0; position < warm.length && performance.now() < end; ) {
       const size = warm.readUInt32LE(position);
       position += 4 + size;
       saved = instance.goOn(warm.subarray(position - size, position), await combine([store?.()]));
