@@ -63,7 +63,8 @@ def test_input_that_needed_the_full_build_joins_next_measurement(tmp_path):
 def test_each_round_draws_new_samples(tmp_path):
     small = FakeSmall(need=lambda k: k["x"])  # Nothing is ever enough.
     improve(entry(x=st.integers(0, 10**9)), small, settings(tmp_path, rounds=3))
-    values = [{k["x"] for k in inputs if k["x"] > 10**5} for inputs in small.checked]
+    # The last ones are the samples. Those before them are variations of older inputs.
+    values = [{k["x"] for k in inputs[-40:] if k["x"] > 10**5} for inputs in small.checked]
     assert len(values) == 3 and not values[0] & values[1] and not values[1] & values[2]
 
 
