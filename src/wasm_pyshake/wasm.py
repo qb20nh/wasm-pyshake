@@ -138,6 +138,14 @@ def read_memory(body: bytes) -> bytearray:
     return memory
 
 
+def unpack(packed: bytes) -> bytes:
+    """The memory that guard.js packed."""
+    reader = Reader(packed)
+    gaps = [reader.unsigned() for _ in range(reader.unsigned())]
+    lengths = [reader.unsigned() for _ in gaps]
+    return b"".join(bytes(gap) + reader.take(length) for gap, length in zip(gaps, lengths, strict=True))
+
+
 # A new segment costs about this many bytes, so shorter runs of zeros stay.
 GAP = 12
 

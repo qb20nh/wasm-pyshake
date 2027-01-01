@@ -8,7 +8,7 @@ from pathlib import Path
 
 from wasm_pyshake import blocks
 from wasm_pyshake.verify import NEVER, Measured, run
-from wasm_pyshake.wasm import DATA, read_memory, sections
+from wasm_pyshake.wasm import DATA, Reader, custom_sections, read_memory, sections, unpack
 
 # The note of a byte that the program read, see runtime/node.js.
 READ = 3
@@ -48,6 +48,8 @@ class Audit:
 
 def memory(wasm: bytes) -> bytes:
     """The data of a file, from address zero."""
+    if packed := custom_sections(wasm).get("pyshake.data"):
+        return unpack(packed)
     return bytes(next((read_memory(body) for number, body in sections(wasm) if number == DATA), b""))
 
 

@@ -29,6 +29,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { addFunctions, countBodies, countFunctions, findFunction, leb, LOADS, mapInstructions, mapSections, Reader, replaceBody, signed } from "./blocks.js";
+import { unpack } from "./runtime/exact.js";
 import { isCopy, isFill, STORES } from "./trace.js";
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c;
@@ -51,6 +52,11 @@ function eachPiece(body, visit) {
 
 /** The data of a file as one piece of memory, from address zero. */
 export function readData(wasm) {
+  const [packed] = WebAssembly.Module.customSections(new WebAssembly.Module(wasm), PACKED);
+  if (packed) {
+    const memory = new Uint8Array(1 << 28);
+    return memory.slice(0, unpack(new Uint8Array(packed), memory));
+  }
   const pieces = [];
   mapSections(wasm, (id, body) => {
     if (id === 11) eachPiece(body, (address, data) => pieces.push([address, data]));
@@ -79,11 +85,12 @@ const ranges = (length, inside, wanted = () => true) => {
 // The longest that one instruction reads. The shadow has room for that at both ends.
 const EDGE = 8;
 
-const ROOM = "pyshake.room";
+const ROOM = "pyshake.room", PACKED = "pyshake.data";
 const PAGE = 65536;
 
-const custom = (name, value) => {
-  const body = Buffer.concat([leb(name.length), Buffer.from(name), Buffer.from(JSON.stringify(value))]);
+const custom = (name, value) => section(name, Buffer.from(JSON.stringify(value)));
+const section = (name, content) => {
+  const body = Buffer.concat([leb(name.length), Buffer.from(name), content]);
   return Buffer.concat([Buffer.of(0), leb(body.length), body]);
 };
 const isRoom = (id, body) => id === 0 && body.subarray(1, 1 + body[0]).toString() === ROOM;
@@ -247,11 +254,30 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     return null;
   };
   const guarded = addFunctions(mapSections(wasm, (id, body) => (id === 10 ? mapInstructions(body, change) : body)), added);
-  const { count, body: segments } = writeData(data);
   return Buffer.concat([
-    mapSections(guarded, (id, body) => (isRoom(id, body) ? null : id === 11 ? segments : id === 12 ? leb(count) : body)),
+    mapSections(guarded, (id, body) => (isRoom(id, body) || id === 11 || id === 12 ? null : body)),
+    section(PACKED, pack(data)),
     custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero }),
   ]);
+}
+
+/**
+ * All bytes that are not zero in one piece, after the numbers that tell their places. The
+ * usual form has five bytes or more for each place, which do not compress well.
+ */
+function pack(memory) {
+  const gaps = [], lengths = [], bytes = [];
+  let last = 0;
+  for (let i = 0; i < memory.length; i++) {
+    if (!memory[i]) continue;
+    const start = i;
+    while (i < memory.length && memory[i]) i++;
+    gaps.push(leb(start - last));
+    lengths.push(leb(i - start));
+    bytes.push(memory.subarray(start, i));
+    last = i;
+  }
+  return Buffer.concat([leb(gaps.length), ...gaps, ...lengths, ...bytes]);
 }
 
 /** A data section for this memory, without so many zeros in a row, or more. */

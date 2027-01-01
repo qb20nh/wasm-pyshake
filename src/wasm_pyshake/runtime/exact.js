@@ -3,13 +3,36 @@
 
 /** What a build says about its data, or undefined if it has all of it. */
 export function dataNotes(module) {
-  const [section] = WebAssembly.Module.customSections(module, "pyshake");
-  return section && JSON.parse(new TextDecoder().decode(section));
+  const [[section], [data]] = ["pyshake", "pyshake.data"].map((name) => WebAssembly.Module.customSections(module, name));
+  return section && { ...JSON.parse(new TextDecoder().decode(section)), data: new Uint8Array(data) };
+}
+
+/** Put packed data into memory. Returns the address after the last byte. */
+export function unpack(data, memory) {
+  let position = 0;
+  const number = () => {
+    let result = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = data[position++];
+      result |= (byte & 127) << shift;
+      if (byte < 128) return result;
+    }
+  };
+  const gaps = Array.from({ length: number() }, number);
+  const lengths = gaps.map(number);
+  let address = 0;
+  gaps.forEach((gap, i) => {
+    address += gap;
+    memory.set(data.subarray(position, (position += lengths[i])), address);
+    address += lengths[i];
+  });
+  return address;
 }
 
 /** Call this after the file is loaded, and before any of its code runs. */
-export function prepareData(memory, { start, end, shift, key, alsoKey, zero }) {
+export function prepareData(memory, { start, end, shift, key, alsoKey, zero, data }) {
   const bytes = new Uint8Array(memory.buffer);
+  unpack(data, bytes);
   const visit = (ranges, change) => {
     let position = 0;
     for (let i = 0; i < ranges.length; i += 2) {
