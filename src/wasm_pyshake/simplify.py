@@ -14,7 +14,7 @@ import re
 import re._compiler
 import re._constants
 import re._parser
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -34,6 +34,7 @@ KNOWN_NAMES = {"sys.platform": "emscripten", "os.name": "posix"}
 
 
 # What means something to type checkers, but little to a running program.
+TYPING_MODULES = ("typing", "typing_extensions")
 TYPING = ("NamedTuple", "TypedDict", "Generic", "Protocol", "cast")
 
 
@@ -70,7 +71,7 @@ def last_name(node: ast.expr) -> str:
     return ast.unparse(node).split(".")[-1]
 
 
-def typing_names(tree: ast.Module) -> dict[str, str]:
+def typing_names(tree: ast.Module, settled: Settled) -> dict[str, str]:
     """What a module calls the things in ``typing``, such as ``t.Generic`` or ``NT``."""
     names = {f"typing.{name}": name for name in TYPING} | {name: name for name in TYPING}
     for node in ast.walk(tree):
@@ -80,7 +81,9 @@ def typing_names(tree: ast.Module) -> dict[str, str]:
                     names |= {f"{alias.asname or alias.name}.{name}": name for name in TYPING}
         elif isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
             names |= {alias.asname or alias.name: alias.name for alias in node.names if alias.name in TYPING}
-    return names
+    if "_GenericAlias" in settled.bound:
+        return names  # ``typing`` itself
+    return {name: kind for name, kind in names.items() if name.split(".")[0] not in settled.origins or settled.means(name, kind, *TYPING_MODULES)}
 
 
 def own_nodes(body: list) -> Iterator[ast.AST]:
@@ -132,7 +135,8 @@ class Settled:
 
     def __init__(self, tree: ast.Module):
         self.bound: Counter[str] = Counter()
-        self.imported: set[str] = set()
+        # Where the names come from: what an import gives, or None for anything else.
+        self.origins: defaultdict[str, set[str | None]] = defaultdict(set)
         self._count(tree, False)
 
     def _count(self, node: ast.AST, again: bool) -> None:
@@ -148,7 +152,9 @@ class Settled:
                     names = [*changed, *changed]
                 case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
                     names = [(alias.asname or alias.name).split(".")[0] for alias in aliases]
-                    self.imported.update(names)
+                    for name, alias in zip(names, aliases, strict=True):
+                        before = f"{'.' * part.level}{part.module or ''}." if isinstance(part, ast.ImportFrom) else ""
+                        self.origins[name].add(before + alias.name if alias.asname or before else name)
                 case ast.arg(arg=name):
                     names = [name]
                 case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
@@ -156,8 +162,19 @@ class Settled:
                 case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
                     names = [name]
             self.bound.update(names * (2 if again else 1))
+            if not isinstance(part, (ast.Import, ast.ImportFrom)):
+                for name in names:
+                    self.origins[name].add(None)
             loops = isinstance(part, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))
             self._count(part, loops or (again and not isinstance(part, SCOPES)))
+
+    def means(self, node: ast.expr | str, name: str, *modules: str) -> bool:
+        """Whether this certainly is what a module has under that name."""
+        if isinstance(node, ast.Call):
+            node = node.func
+        root, *rest = (node if isinstance(node, str) else ast.unparse(node)).split(".")
+        found = {origin and ".".join([origin, *rest]) for origin in self.origins.get(root, ())}
+        return bool(found) and found <= {f"{module}.{name}" for module in modules}
 
     def factory(self, node: ast.expr, hidden: set[str]) -> bool:
         """Whether a method can evaluate this each time, as if that was done only once."""
@@ -167,7 +184,7 @@ class Settled:
             names = {part.id for part in ast.walk(node) if isinstance(part, ast.Name)}
             return not (node.args.defaults or node.args.kw_defaults or hidden & (names - own))
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            return node.value.id in self.imported and self.factory(node.value, hidden)
+            return None not in self.origins.get(node.value.id, {None}) and self.factory(node.value, hidden)
         if not isinstance(node, ast.Name) or node.id in hidden:
             return False
         return self.bound[node.id] == (0 if hasattr(builtins, node.id) else 1)
@@ -200,7 +217,7 @@ class Simplify(ast.NodeTransformer):
                 if isinstance(argument, ast.arg):
                     argument.annotation = None
         # Signatures written only for type checkers.
-        if any(last_name(item) == "overload" for item in node.decorator_list):
+        if any(self.settled.means(item, "overload", *TYPING_MODULES) for item in node.decorator_list):
             return None
         node.decorator_list = [
             item for item in node.decorator_list if not is_entry_mark(item)
@@ -329,7 +346,7 @@ def without_fields(node: ast.ClassDef, fields, defaults: dict[str, ast.stmt] = {
 
 def expand_dataclass(node: ast.ClassDef, options: Options, settled: Settled) -> None:
     """Write out the methods that ``@dataclass`` would make."""
-    call = next((d for d in node.decorator_list if last_name(d) == "dataclass"), None)
+    call = next((d for d in node.decorator_list if settled.means(d, "dataclass", "dataclasses")), None)
     if call is None:
         return
     fields = class_fields(node)
@@ -368,7 +385,7 @@ def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.
         if isinstance(value, ast.Call) and last_name(value) == "field":
             if [keyword.arg for keyword in value.keywords] != ["default_factory"]:
                 return None
-            if not settled.factory(value.keywords[0].value, hidden):
+            if not settled.means(value, "field", "dataclasses") or not settled.factory(value.keywords[0].value, hidden):
                 return None
             # Nobody passes the built-in ``super`` itself, so it means "not given".
             parameters.append(f"{name}=super")
@@ -543,6 +560,8 @@ class CompilePatterns(ast.NodeTransformer):
                 return node
         if any(keyword.arg in (None, "flags", "pattern") for keyword in node.keywords):
             return node
+        if any(isinstance(value, ast.Starred) for value in rest):
+            return node  # There can be flags in it.
         try:
             code = compile_pattern(pattern)
         except re.PatternError:
@@ -556,7 +575,7 @@ class CompilePatterns(ast.NodeTransformer):
 
     def apply(self, tree: ast.Module) -> None:
         places = [i for i, item in enumerate(tree.body) if ast.unparse(item) == "import re"]
-        if not places:
+        if not places or Settled(tree).origins["re"] != {"re"}:
             return  # ``re`` could be something else here.
         self.visit(tree)
         if self.patterns:
@@ -587,7 +606,8 @@ def compile_pattern(pattern: str | bytes) -> str:
 
 def simplify(source: str, options: Options) -> ast.Module:
     tree = ast.parse(source)
-    tree = Simplify(options, typing_names(tree), Settled(tree)).visit(tree)
+    settled = Settled(tree)
+    tree = Simplify(options, typing_names(tree, settled), settled).visit(tree)
     if not options.docstrings and ast.get_docstring(tree, clean=False) is not None:
         tree.body = tree.body[1:]
     for node in ast.walk(tree):

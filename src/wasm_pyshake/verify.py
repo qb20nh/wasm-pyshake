@@ -224,13 +224,16 @@ def upper_bound(failures: int, trials: int) -> float:
     if failures >= trials:
         return 1.0
 
+    # The numbers of ways are too large for a float, and the shares too small. Logarithms are not.
+    total = math.lgamma(trials + 1)
+    ways = [total - math.lgamma(k + 1) - math.lgamma(trials - k + 1) for k in range(failures + 1)]
+
     def at_most(share: float) -> float:
-        return sum(
-            math.comb(trials, k) * share**k * (1 - share) ** (trials - k) for k in range(failures + 1)
-        )
+        yes, no = math.log(share), math.log1p(-share)
+        return math.fsum(math.exp(way + k * yes + (trials - k) * no) for k, way in enumerate(ways))
 
     low, high = 0.0, 1.0
-    for _ in range(60):
+    for _ in range(50):
         middle = (low + high) / 2
         low, high = (middle, high) if at_most(middle) > 0.05 else (low, middle)
     return high

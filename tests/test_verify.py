@@ -27,6 +27,12 @@ def test_upper_bound_with_failures():
     assert upper_bound(0, 0) == 1.0
 
 
+def test_upper_bound_of_many_trials():
+    assert upper_bound(300, 3000) == pytest.approx(0.1096, abs=2e-4)
+    assert upper_bound(999_999, 1_000_000) < 1
+    assert upper_bound(1, 100_000) == pytest.approx(4.744e-5, rel=1e-3)
+
+
 def test_same_exception_on_both_sides_is_no_failure():
     def fails(x):
         raise KeyError(x)

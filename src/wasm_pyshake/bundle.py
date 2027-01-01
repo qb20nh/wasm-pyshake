@@ -30,7 +30,8 @@ def read_sources(folders: list[Path | tuple[Path, str]]) -> tuple[dict[str, str]
         paths = folder.rglob("*.py")
         if only:
             paths = [*folder.glob(f"{only}.py"), *(folder / only).rglob("*.py")]
-        for path in sorted(paths):
+        # Python takes a package before a module with the same name.
+        for path in sorted(paths, key=lambda path: (path.name == "__init__.py", path)):
             parts = path.relative_to(folder).with_suffix("").parts
             if parts[0] in IGNORED or any("." in part for part in parts):
                 continue

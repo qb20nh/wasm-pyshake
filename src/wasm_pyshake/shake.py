@@ -1211,9 +1211,12 @@ class Shaker:
         for name in sorted(self.live_modules):
             module = self.modules[name]
             removed |= self._removed_names(module)
-            self._trim_all(module)
             module.tree.body = with_stand_ins(self._filter(module.tree.body))
-            modules[name] = ast.fix_missing_locations(module.tree)
+        if not any(reads_public_names(self.modules[name].tree) for name in self.live_modules if not is_standard(name)):
+            for name in self.live_modules:
+                self._trim_all(self.modules[name])
+        for name in sorted(self.live_modules):
+            modules[name] = ast.fix_missing_locations(self.modules[name].tree)
         removed |= self.modules.sources.keys() - modules.keys()
         packages = self.modules.packages & modules.keys()
         notes = [f"{module}:{line} {what}" for module, line, what in sorted(self.reflection)]
@@ -1311,6 +1314,30 @@ def with_stand_ins(body: list[ast.stmt]) -> list[ast.stmt]:
 def holds_state(item: ast.stmt) -> bool:
     """Whether a statement gives a name to something that can change."""
     return isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and not isinstance(item.value, (ast.Constant, type(None)))
+
+
+def reads_public_names(tree: ast.Module) -> bool:
+    """Whether a program looks at ``__all__``, and not only to make another one."""
+    renamed = {
+        alias.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name == "__all__" and alias.asname
+    }
+    stack: list[ast.AST] = [tree]
+    while stack:
+        match node := stack.pop():
+            case ast.Assign(targets=[ast.Name("__all__")]) | ast.AugAssign(target=ast.Name("__all__")) | ast.AnnAssign(target=ast.Name("__all__")):
+                continue
+            case ast.Expr(ast.Call(func=ast.Attribute(value=ast.Name("__all__")))):
+                continue
+            case ast.Attribute(attr="__all__") | ast.Constant("__all__") | ast.Name("__all__"):
+                return True
+            case ast.Name(name) if name in renamed:
+                return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
 
 
 def may_have_effects(node: ast.expr) -> bool:

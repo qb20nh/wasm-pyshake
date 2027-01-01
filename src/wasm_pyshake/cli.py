@@ -76,7 +76,7 @@ def run_build(options: argparse.Namespace) -> None:
     toolchain = Toolchain(options.work)
     build = toolchain.work / "builds" / options.entry.replace(":", "-")
     shutil.rmtree(build, ignore_errors=True)
-    whole = build_whole(toolchain, entry, [*folders, *paths], recipes, build)
+    whole = build_whole(toolchain, entry, [*folders, *reversed(paths)], recipes, build)  # The last one counts.
     if options.browser:
         (build / "browser").touch()  # So that checks use it as well.
     small = SmallBuild(toolchain, whole, options.exact)

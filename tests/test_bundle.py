@@ -123,3 +123,11 @@ def test_the_fast_decimal_module_is_chosen_over_the_python_one():
     tree = ast.parse(Path(decimal.__file__).read_text())
     resolve_c_modules(tree, host_c_modules(), {"_pydecimal": ""})
     assert "_pydecimal" not in ast.unparse(tree)
+
+
+def test_a_package_comes_before_a_module_with_the_same_name(tmp_path):
+    (tmp_path / "both").mkdir()
+    (tmp_path / "both" / "__init__.py").write_text("package")
+    (tmp_path / "both.py").write_text("module")
+    sources, packages = read_sources([tmp_path])
+    assert sources["both"] == "package" and packages == {"both"}

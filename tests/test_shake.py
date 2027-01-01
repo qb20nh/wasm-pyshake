@@ -1050,3 +1050,55 @@ def test_modules_that_set_something_while_they_load_stay(settings):
         "kit.options": "import contextlib\ntable = {}\n@contextlib.contextmanager\ndef prefix(p): yield\n"
         "def add(name, value): table[name] = value\ndef get(): return sorted(table.items())\n",
     })  # fmt: skip
+
+
+@pytest.mark.parametrize("source", [
+    "def run(x, re=Other()): return re.match('a', 'a')", "def run(x): return [re.sub('a', 'b', 'a') for re in [Other()]]",
+    "def run(x):\n    re = Other()\n    return re.compile('a')", "re = Other()\ndef run(x): return re.search('a', 'a')",
+    "from other import thing as re\ndef run(x): return re.match('a', 'a')",
+    "def run(x):\n    rest = ['ba', re.I]\n    return str(re.match('B', *rest))",
+])
+def test_only_calls_of_the_real_re_module_are_compiled(source):
+    assert_same(f"import re\nclass Other:\n    def __getattr__(self, name): return lambda *values: (name, values)\n{source}", 1,
+                other="class Thing:\n    def match(self, *values): return values\nthing = Thing()")  # fmt: skip
+
+
+def test_expressions_are_compiled_also_if_functions_import_re():
+    result = assert_same("""
+        import re
+        def other():
+            import re
+            return re.sub("b", "c", "ab")
+        def run(x): return re.sub("a", "b", "a"), other()
+    """, 1)
+    assert text(result).count("_sre_compile(") == 2
+
+
+@pytest.mark.parametrize("source", [
+    "from other import cast\ndef run(x): return cast(x, 2)", "def cast(a, b): return a, b\ndef run(x): return cast(x, 2)",
+    "from other import Protocol\nclass A(Protocol): pass\ndef run(x): return A().hello()",
+    "from other import dataclass\n@dataclass\nclass A:\n    a: int = 1\ndef run(x): return A.mark, A().a",
+    "import other\n@other.dataclass\nclass A:\n    a: int = 1\ndef run(x): return A.mark, A().a",
+    "from other import overload\n@overload\ndef f(x): return x\ndef run(x): return f(x)",
+    "from other import NamedTuple\nclass A(NamedTuple):\n    a: int = 1\ndef run(x): return A().hello(), A.a",
+])
+def test_names_from_typing_and_dataclasses_can_be_of_others(source):
+    assert_same(source, 1, other="""
+        def cast(a, b): return a, b
+        class Protocol:
+            def hello(self): return "hello"
+        NamedTuple = Protocol
+        def dataclass(cls):
+            cls.mark = "mark"
+            return cls
+        def overload(f): return lambda x: (f(x), "overload")
+    """)
+
+
+@pytest.mark.parametrize("read, more", [
+    ("__all__", ""), ("names.__all__", "import names"), ("getattr(names, '__all__')", "import names"), ("both.__all__", "import both"),
+])
+def test_programs_can_read_the_list_of_public_names(read, more):
+    module = "__all__ = ['first', 'second']\ndef first(): pass\ndef second(): pass"
+    assert_same(f"{module}\n{more}\ndef run(x): return ','.join({read})", 1, names=module,
+                both="import names\n__all__ = ['third'] + names.__all__\ndef third(): pass")  # fmt: skip
