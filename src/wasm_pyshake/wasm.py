@@ -143,7 +143,12 @@ def unpack(packed: bytes) -> bytes:
     reader = Reader(packed)
     gaps = [reader.unsigned() for _ in range(reader.unsigned())]
     lengths = [reader.unsigned() for _ in gaps]
-    return b"".join(bytes(gap) + reader.take(length) for gap, length in zip(gaps, lengths, strict=True))
+    words = sum(lengths)
+    content = bytearray(words * 4)
+    for place in range(4):
+        content[place::4] = reader.take(words)
+    reader = Reader(bytes(content))
+    return b"".join(bytes(gap * 4) + reader.take(length * 4) for gap, length in zip(gaps, lengths, strict=True))
 
 
 # A new segment costs about this many bytes, so shorter runs of zeros stay.

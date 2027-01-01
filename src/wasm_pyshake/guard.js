@@ -262,22 +262,25 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
 }
 
 /**
- * All bytes that are not zero in one piece, after the numbers that tell their places. The
- * usual form has five bytes or more for each place, which do not compress well.
+ * All words of four bytes that are not zero in one piece, after the numbers that tell their
+ * places. The usual form has five bytes or more for each place, which do not compress well.
+ * First come the lowest bytes of all words, then the next ones. In the highest bytes of
+ * addresses and small numbers, little changes.
  */
 function pack(memory) {
-  const gaps = [], lengths = [], bytes = [];
+  const gaps = [], lengths = [], words = [];
+  const filled = (i) => memory[i] || memory[i + 1] || memory[i + 2] || memory[i + 3];
   let last = 0;
-  for (let i = 0; i < memory.length; i++) {
-    if (!memory[i]) continue;
+  for (let i = 0; i < memory.length; i += 4) {
+    if (!filled(i)) continue;
     const start = i;
-    while (i < memory.length && memory[i]) i++;
-    gaps.push(leb(start - last));
-    lengths.push(leb(i - start));
-    bytes.push(memory.subarray(start, i));
+    for (; i < memory.length && filled(i); i += 4) words.push(i);
+    gaps.push(leb((start - last) / 4));
+    lengths.push(leb((i - start) / 4));
     last = i;
   }
-  return Buffer.concat([leb(gaps.length), ...gaps, ...lengths, ...bytes]);
+  const columns = [0, 1, 2, 3].map((place) => Buffer.from(words.map((i) => memory[i + place] ?? 0)));
+  return Buffer.concat([leb(gaps.length), ...gaps, ...lengths, ...columns]);
 }
 
 /** A data section for this memory, without so many zeros in a row, or more. */
