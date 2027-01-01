@@ -169,6 +169,13 @@ export async function startInstance(createModule, wasm, app, record = false, sta
     reset,
     /** The memory from which every call starts. */
     saved,
+    /** Make a call from where the last one ended. Returns the memory after it. */
+    goOn(data, services = NO_SERVICES) {
+      session = services;
+      session.begin(() => module.HEAPU8.buffer);
+      guard(() => module._call(place(data), data.length));
+      return module.HEAPU8.slice(0, module._heap_end());
+    },
     /**
      * @param services what the browser does for this call and its repetitions
      * @returns {{text: boolean, bytes: Uint8Array}}

@@ -15,7 +15,8 @@
 //   files      a file with the real place and the size of each file that the program can read
 //   opened     gets the ones that it opened
 //   seen       a file with such notes from before, whose data has an ``end``
-//   memory     gets the memory that the program has after it started
+//   memory     gets the memory that the program has after it started, and then made the
+//              calls in inputs ``warm`` times
 //   python     a Python with Pillow, if the browser is to encode images. That does it here.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -200,9 +201,18 @@ if (memory) {
       await error.promise;
     }
   }
-  const { saved } = instance;
+  let { saved } = instance;
+  const warm = readFileSync(inputs);
+  for (let round = 0; round < settings.warm; round++) {
+    for (let position = 0; position < warm.length; ) {
+      const size = warm.readUInt32LE(position);
+      position += 4 + size;
+      saved = instance.goOn(warm.subarray(position - size, position), await combine([store?.()]));
+    }
+  }
   saved.fill(0, 0, settings.stack); // Nothing on the stack is in use now.
   writeFileSync(memory, saved);
+  process.exit();
 }
 const data = readFileSync(inputs);
 const lines = [];

@@ -36,6 +36,10 @@ PASSES = 3
 # How often to look for what else the inputs need, and how many of them look first.
 ATTEMPTS = 200
 SCOUTS = 16
+# How many different calls warm up the program.
+WARM = 30
+# How often it makes each of them. Python replaces instructions after they ran a few times.
+ROUNDS = 3
 FULL = ("full.wasm", "full.bin")
 SMALL = ("runtime.wasm", "app.bin")
 
@@ -68,6 +72,8 @@ class SmallBuild:
         self.exact = exact
         # What all measurements start from.
         self.source = "whole.wasm"
+        # How often an exact build makes some calls before it is frozen.
+        self.warm = ROUNDS
         # More inputs for an exact build, how long to try them, and those that were useful.
         self.feed: Iterator[dict] | None = None
         self.feed_seconds = 0.0
@@ -252,14 +258,11 @@ class SmallBuild:
         It has the memory of the program after it started, so nothing in it is for that.
         """
         folder = self.folder
-        memory, stack = folder / "memory", STACK
-        run(folder, ("whole.wasm", "app.bin"), [], memory=str(memory), stack=stack, jobs=1)
-        place = self.layout.find("sbrk_val")
-        image = bytearray(memory.read_bytes())
-        start = int.from_bytes(data_of((folder / "whole.wasm").read_bytes())[place : place + 4], "little")
-        clear_freed(image, first_block(image, start))
-        memory.write_bytes(image)
-        self._guard("freeze", "whole.wasm", "started.wasm", place, memory)
+        self._freeze()
+        if self.warm and self.run_from("started.wasm") != self.outcomes:
+            # It remembers something from call to call. So let each one be the first.
+            self.warm = 0
+            self._freeze()
         source = "started.wasm"
         for number in range(PASSES):
             ran, found = marks(folder, source, None, self.inputs)
@@ -276,6 +279,26 @@ class SmallBuild:
         self._feed(used, stores)
         self._guard("guard", "stripped.wasm", "runtime.wasm", folder / "used")
         self._expect_same(self.run(self.inputs, full=False))
+
+    def run_from(self, wasm: str) -> list[Outcome]:
+        return run(self.folder, (wasm, None), self.inputs).outcomes
+
+    def _freeze(self) -> None:
+        """Write started.wasm: all code, and the memory of the program after it started.
+
+        It also has made some calls by then. Python is faster after that, and programs have
+        filled their caches. The code that did this is not needed any more either.
+        """
+        folder = self.folder
+        memory, whole = folder / "memory", folder / "whole.wasm"
+        calls = self.inputs[:: len(self.inputs) // WARM + 1]
+        run(folder, (whole.name, "app.bin"), calls, memory=str(memory), stack=STACK, warm=self.warm, jobs=1)
+        place = self.layout.find("sbrk_val")
+        image = bytearray(memory.read_bytes())
+        start = int.from_bytes(data_of(whole.read_bytes())[place : place + 4], "little")
+        clear_freed(image, first_block(image, start))
+        memory.write_bytes(image)
+        self._guard("freeze", whole.name, "started.wasm", place, memory)
 
     def _feed(self, used: bytes, stores: bytes) -> None:
         """Look for more data that inputs read, with many of them.

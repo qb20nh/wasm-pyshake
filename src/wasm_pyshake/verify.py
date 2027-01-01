@@ -131,6 +131,8 @@ def run(
             done = subprocess.run(command, capture_output=True, text=True)
             if done.returncode:
                 raise SystemExit(f"The build stopped:\n{done.stderr[-3000:]}")
+            if "memory" in more:
+                return [], b"", "", b"", []
             lines = Path(paths["outputs"]).read_text().splitlines()
             return (
                 [read_outcome(json.loads(line)) for line in lines],

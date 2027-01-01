@@ -336,3 +336,20 @@ def test_import_star_does_not_skip_what_replaces_something_else(toolchain, tmp_p
     small = SmallBuild(toolchain, whole)
     small.add([{"x": 1}])
     assert [item.result for item in small.measure()] == ["right right"]
+
+
+@pytest.mark.parametrize("source, warm", [
+    ("seen = []\ndef run(x):\n    seen.append(x)\n    return str(len(seen))\n", False),
+    ("import functools, re\n@functools.cache\ndef slow(x): return re.sub('b+', 'c', 'abba' * x)\ndef run(x): return slow(x)\n", True),
+])  # fmt: skip
+def test_an_exact_build_warms_up_unless_the_program_remembers_its_calls(toolchain, tmp_path_factory, source, warm):
+    folder = tmp_path_factory.mktemp("warm")
+    (folder / "warm_app.py").write_text(source)
+    entry = Entry("warm_app", "run", None, {})
+    small = SmallBuild(toolchain, build_whole(toolchain, entry, [folder], [], folder / "out"), exact=True)
+    small.add([{"x": x} for x in (1, 2, 3)])
+    small.measure()
+    small.write()
+    assert bool(small.warm) == warm
+    assert [o.result for o in small.run([{"x": 2}] * 3, full=False)] == (["acaaca"] * 3 if warm else ["1"] * 3)
+    assert small.audit().unused_data == 0
