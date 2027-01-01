@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { freeze, guard, READ, readData, reserve, WRITTEN, WRITTEN_AT_START } from "../../src/wasm_pyshake/guard.js";
-import { dataNotes, prepareData } from "../../src/wasm_pyshake/runtime/exact.js";
+import { dataNotes, prepareData, restorer } from "../../src/wasm_pyshake/runtime/exact.js";
 import { trace } from "../../src/wasm_pyshake/trace.js";
 import { assemble, skip } from "./assemble.js";
 
@@ -149,4 +149,22 @@ test("a frozen program goes on from where it was", { skip }, () => {
   then.ctors(); // This would set memory up again.
   assert.deepEqual([16, 17, 90000].map(then.f), ["a".charCodeAt(0), 120, 7]);
   assert.ok(then.f(BREAK + 2) > 1); // There is room for the shadow after it.
+});
+
+test("after a call, memory is as before in all places that the program can read", { skip }, () => {
+  const wasm = make(`(if (i32.lt_u (local.get $x) (i32.const 50)) (then (i32.store (i32.const 20) (local.get $x)) (i32.store8 (i32.const 17) (i32.const 9))))
+    (i32.add (i32.load (i32.const 20)) (i32.load8_u (i32.const 16)))`);
+  const { file } = exact(wasm, [7]);
+  const module = new WebAssembly.Module(file);
+  const { memory, f } = new WebAssembly.Instance(module, {}).exports;
+  const notes = dataNotes(module);
+  prepareData(memory, notes);
+  const bytes = () => new Uint8Array(memory.buffer);
+  const saved = bytes().slice(0, notes.changes + notes.parts);
+  const restore = restorer(bytes, saved, notes);
+  assert.equal(f(7), 7 + "a".charCodeAt(0));
+  bytes()[saved.length + 5] = 1;
+  restore(saved.length + 10);
+  assert.deepEqual(bytes().slice(notes.first, notes.changes + notes.parts + 10), Uint8Array.from([...saved.subarray(notes.first), ...new Array(10).fill(0)]));
+  stops(() => f(60)); // The value that the first call wrote is gone.
 });

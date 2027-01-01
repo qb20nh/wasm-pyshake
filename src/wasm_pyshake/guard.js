@@ -84,6 +84,9 @@ const ranges = (length, inside, wanted = () => true) => {
 
 // The longest that one instruction reads. The shadow has room for that at both ends.
 const EDGE = 8;
+// After the shadow comes a byte for so many bytes of it (a power of two). It is set when
+// that part of the shadow changes, so that few of them have to be restored after a call.
+const CHANGE = 12;
 
 const ROOM = "pyshake.room", PACKED = "pyshake.data";
 const PAGE = 65536;
@@ -137,7 +140,7 @@ export function reserve(wasm, breakAt) {
   const first = new DataView(memory.buffer).getUint32(breakAt, true);
   if (first % 8 || first < memory.length) throw new Error("The program does not start where it should");
   // Whole pages, so that all addresses change as little as possible.
-  const pages = Math.ceil((size + EDGE) / PAGE);
+  const pages = Math.ceil((size + EDGE + (size >> CHANGE) + 1) / PAGE);
   new DataView(memory.buffer).setUint32(breakAt, first + pages * PAGE, true);
   const data = inFewPieces(memory);
   const result = mapSections(wasm, (id, body) => {
@@ -200,13 +203,16 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     if (!made.has(name)) made.set(name, functions + added.push(make()) - 1);
     return made.get(name);
   };
+  const changes = first + size + EDGE;
+  const changed = (local) => [0x20, local, 0x41, CHANGE, 0x76, 0x41, 1, 0x3a, 0, ...leb(changes)];
   const clears = (code, offset) =>
     once(`clear ${code} ${offset}`, () => {
       const [size, type] = STORES[code];
       const [zero, clear] = { 1: [0x41, 0x3a], 2: [0x41, 0x3b], 4: [0x41, 0x36], 8: [0x42, 0x37] }[size];
       const address = offset ? [...get, 0x41, ...signed(offset), 0x6a] : get;
       return { parameters: [I32, type], results: [], locals: [[1, I32]], body: [
-        ...get, 0x20, 1, code, 0, ...leb(offset), ...place(address, 2), zero, 0, clear, 0, ...leb(first),
+        ...get, 0x20, 1, code, 0, ...leb(offset), ...place(address, 2), 0x22, 2, zero, 0, clear, 0, ...leb(first),
+        ...changed(2),
       ] };
     });
   // The same for any number of bytes, given an address and a size.
@@ -214,7 +220,7 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
     once("clear", () => ({ parameters: [I32, I32], results: [], locals: [[2, I32]], body: [
       0x02, 0x40, 0x03, 0x40,
       0x20, 2, 0x20, 1, 0x4f, 0x0d, 1, // all bytes done
-      ...place([0x20, 0, 0x20, 2, 0x6a], 3), 0x41, 0, 0x3a, 0, ...leb(first),
+      ...place([0x20, 0, 0x20, 2, 0x6a], 3), 0x22, 3, 0x41, 0, 0x3a, 0, ...leb(first), ...changed(3),
       0x20, 2, 0x41, 1, 0x6a, 0x21, 2, 0x0c, 0, 0x0b, 0x0b,
     ] }));
   const thenClear = (name, inner) =>
@@ -257,7 +263,7 @@ export function guard(wasm, used, stores = used.subarray(readData(wasm).length))
   return Buffer.concat([
     mapSections(guarded, (id, body) => (isRoom(id, body) || id === 11 || id === 12 ? null : body)),
     section(PACKED, pack(data)),
-    custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero }),
+    custom("pyshake", { start, end: memory.length, shift, key, alsoKey, zero, first, changes, parts: (size >> CHANGE) + 1, change: 1 << CHANGE }),
   ]);
 }
 

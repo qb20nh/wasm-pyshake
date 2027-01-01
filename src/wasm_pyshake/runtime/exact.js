@@ -52,3 +52,36 @@ export function prepareData(memory, { start, end, shift, key, alsoKey, zero, dat
   // These are written before they are read.
   visit(zero, (from, to) => bytes.fill(0, from + shift, to + shift));
 }
+
+// Parts of this size are restored if the program can use anything in them.
+const BLOCK = 1024;
+
+/**
+ * A function that makes memory as it was when ``saved`` was copied from it, up to ``last``.
+ * What is missing cannot be read, so it does not matter what a call has written there.
+ */
+export function restorer(getMemory, saved, { start, end, shift, first, changes, parts, change }) {
+  const places = [];
+  for (let from = start; from < end; from += BLOCK) {
+    const to = Math.min(from + BLOCK, end);
+    if (saved.subarray(from + shift, to + shift).includes(0)) {
+      if (places.at(-1)?.[1] === from) places.at(-1)[1] = to;
+      else places.push([from, to]);
+    }
+  }
+  // Only the shadow and its notes are from here to the heap that calls use.
+  const rest = changes + parts;
+  const copies = places.map(([from, to]) => [saved.subarray(from, to), from]);
+  return (last) => {
+    const memory = getMemory();
+    for (const [bytes, from] of copies) memory.set(bytes, from);
+    for (let i = 0; i < parts; i++) {
+      if (!memory[changes + i]) continue;
+      memory[changes + i] = 0;
+      const from = first + i * change;
+      memory.set(saved.subarray(from, Math.min(from + change + 8, changes)), from);
+    }
+    memory.set(saved.subarray(rest), rest);
+    memory.fill(0, saved.length, last);
+  };
+}

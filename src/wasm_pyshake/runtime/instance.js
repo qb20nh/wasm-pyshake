@@ -1,5 +1,5 @@
 // One running interpreter.
-import { dataNotes, prepareData } from "./exact.js";
+import { dataNotes, prepareData, restorer } from "./exact.js";
 
 const TEXT = 1;
 const ERROR = 2;
@@ -149,13 +149,19 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   // Every call starts from this memory. So no call can see what another one did,
   // and objects that refer to each other do not pile up.
   const saved = module.HEAPU8.slice(0, module._heap_end());
+  const notes = dataNotes(wasm);
+  const restore = notes
+    ? restorer(() => module.HEAPU8, saved, notes)
+    : (last) => {
+        module.HEAPU8.set(saved);
+        module.HEAPU8.fill(0, saved.length, last);
+      };
   let used = false;
   const reset = () => {
     // Notes about functions must last from call to call.
     if (!used || record) return;
     const last = guard(() => module._heap_end());
-    module.HEAPU8.set(saved);
-    module.HEAPU8.fill(0, saved.length, last);
+    restore(last);
     used = false;
   };
   return {
