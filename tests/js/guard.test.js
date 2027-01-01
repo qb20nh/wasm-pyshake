@@ -138,7 +138,7 @@ for (const [name, store] of [
 }
 
 test("a frozen program goes on from where it was", { skip }, () => {
-  const wasm = assemble(`(module (memory (export "memory") 1) (data (i32.const 16) "ab") (data (i32.const 60) "\\00\\04\\00\\00")
+  const wasm = assemble(`(module (memory (export "memory") 2) (data (i32.const 16) "ab") (data (i32.const 60) "\\00\\04\\00\\00")
     (func $__wasm_call_ctors (export "ctors") (i32.store8 (i32.const 16) (i32.const 0)))
     (func (export "begin") (i32.store8 (i32.const 17) (i32.const 120)) (i32.store8 (i32.const 90000) (i32.const 7)) (i32.store (i32.const 60) (i32.const 90112)))
     (func (export "f") (param $x i32) (result i32) (i32.load8_u (local.get $x))))`);
