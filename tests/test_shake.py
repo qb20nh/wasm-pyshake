@@ -878,3 +878,16 @@ def test_a_package_loads_its_c_modules_in_the_same_order():
     extra = {"app": "import kit\ndef run(x): return kit.second", "kit": "from kit._one import first\nfrom ._two import second\nfrom _heapq import heappop\n"}
     result = shake([("app", "run")], sources | extra, packages | {"kit"}, host_c_modules() | {"kit._one": None, "kit._two": None})
     assert ast.unparse(result.modules["kit"]) == "from kit._one import first\nfrom ._two import second"
+
+
+@pytest.mark.parametrize("source", [
+    "class Meta(type):\n    def __init__(cls, *rest):\n        super().__init__(*rest)\n        S.register(cls)\n"
+    "class Registry:\n    def __init__(self): self.known = {}\n    def register(self, c): self.known[c.__name__] = c\n"
+    "S = Registry()\nclass Base(metaclass=Meta): pass\nclass Hidden(Base): pass\ndef run(x): return sorted(S.known)\n",
+    "class Base:\n    known = []\n    def __init_subclass__(cls, **rest): cls.known.append(cls.__name__)\n"
+    "class Middle(Base): pass\nclass Hidden(Middle): pass\ndef run(x): return Base.known\n",
+    "known = {}\nclass Base:\n    def __init_subclass__(cls, key, **rest): known[key] = cls\n"
+    "class Hidden(Base, key='h'): pass\ndef run(x): return sorted(known)\n",
+])  # fmt: skip
+def test_classes_that_register_themselves_stay(source):
+    assert_same(source, 1)

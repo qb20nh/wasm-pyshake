@@ -79,7 +79,7 @@ class Module:
     scope: dict[str, list[ast.stmt]] = field(default_factory=partial(defaultdict, list))
     always: list[ast.stmt] = field(default_factory=list)
     stars: list[str] = field(default_factory=list)
-    # Functions and classes with decorators, which can register them somewhere.
+    # Functions and classes with decorators or bases, which can register them somewhere.
     decorated: list[ast.stmt] = field(default_factory=list)
 
 
@@ -440,11 +440,19 @@ def subject(item: ast.stmt) -> str | None:
 FILLS = {"add", "append", "appendleft", "extend", "insert", "register", "setdefault", "update", "__setitem__", "__setattr__"}
 
 
-def registries(definition: ast.stmt) -> set[str]:
+def registries(definition: ast.stmt, shared: bool = False) -> set[str]:
     """Names of the objects from outside that a decorator puts something into.
 
     Such as ``table`` in ``def keep(f): table[f.__name__] = f; return f``.
+
+    Args:
+        shared: whether this works on a class, whose attributes its bases have too
     """
+    first = {
+        node.args.args[0].arg
+        for node in ast.walk(definition)
+        if shared and isinstance(node, FUNCTIONS) and node.args.args
+    }
     own = {node.arg for node in ast.walk(definition) if isinstance(node, ast.arg)}
     own |= {node.id for node in ast.walk(definition) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
     own |= {node.name for node in ast.walk(definition) if isinstance(node, FUNCTIONS) and node is not definition}
@@ -455,8 +463,9 @@ def registries(definition: ast.stmt) -> set[str]:
         root = target
         while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
             root = root.func if isinstance(root, ast.Call) else root.value
-        if name and isinstance(root, ast.Name) and root.id not in own:
-            found.add(name)
+        if name and isinstance(root, ast.Name):
+            if root.id not in own or (root.id in first and target is not root):
+                found.add(name)
 
     for node in ast.walk(definition):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -477,7 +486,7 @@ def index(module: Module, body: list[ast.stmt]) -> None:
     for item in body:
         if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
             module.scope[item.name].append(item)
-            if item.decorator_list:
+            if item.decorator_list or getattr(item, "bases", None) or getattr(item, "keywords", None):
                 module.decorated.append(item)
         elif isinstance(item, (ast.Import, ast.ImportFrom)):
             (alias,) = item.names
@@ -627,6 +636,7 @@ class Shaker:
         self.registered: dict[str, list] = defaultdict(list)
         self.mentions: dict[str, set[int]] = defaultdict(set)
         self.loads: dict[str, set] = {}
+        self.classes: dict[int, set[str]] = {}
         self.decorators: set[int] = set()  # ids of all nodes in the ones that register
 
     # Finding what is reachable
@@ -731,6 +741,8 @@ class Shaker:
         something is put into, or a module and the name of an object in it, such as an
         ``app`` with ``@app.route``. Nothing needs to mention ``item`` itself."""
         keys: set[str | tuple[str, str]] = set()
+        if isinstance(item, ast.ClassDef):
+            keys |= self._registers_classes(item, module)
         for decorator in item.decorator_list:
             function = decorator.func if isinstance(decorator, ast.Call) else decorator
             owner, name = module, getattr(function, "id", None)
@@ -749,6 +761,33 @@ class Shaker:
                 if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
                     self.decorators |= {id(node) for node in ast.walk(definition)}
                     keys |= places
+        return keys
+
+    def _registers_classes(self, item: ast.ClassDef, module: Module) -> Set[str]:
+        """What a class is put into by its metaclass, or by ``__init_subclass__`` of a base."""
+        if id(item) in self.classes:
+            return self.classes[id(item)]
+        keys: set[str] = set()
+        self.classes[id(item)] = keys
+        metaclasses = [word.value for word in item.keywords if word.arg == "metaclass"]
+        for node in [*metaclasses, *item.bases]:
+            owner, name = module, getattr(node, "id", None)
+            if isinstance(node, ast.Attribute):
+                owner, name = self.modules.get(self._module_of(node.value, module, {})), node.attr
+            found = owner and name and self._definition(owner, name)
+            if not found or is_standard(found[0].name):
+                continue
+            for definition in found[0].scope[found[1]]:
+                if not isinstance(definition, ast.ClassDef):
+                    continue
+                makers = [definition] if node in metaclasses else [
+                    part for part in definition.body if isinstance(part, FUNCTIONS) and part.name == "__init_subclass__"
+                ]
+                for maker in makers:
+                    if places := registries(maker, shared=True):
+                        self.decorators |= {id(part) for part in ast.walk(maker)}
+                        keys |= places
+                keys |= self._registers_classes(definition, found[0])
         return keys
 
     def _registers_when_loaded(self, name: str) -> set[str | tuple[str, str]]:
