@@ -140,4 +140,7 @@ def write_services(out: Path, webp: bool, files: dict[str, Path], first: set[str
 def main() -> None:
     sys.stdout.reconfigure(line_buffering=True)
     options = parser().parse_args()
+    # There is one thread in WebAssembly too. Those of OpenMP, which scikit-learn uses, do
+    # not survive a fork, so working out what to expect would never end.
+    os.environ["OMP_NUM_THREADS"] = "1"
     options.run(options)
