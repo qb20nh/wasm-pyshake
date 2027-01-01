@@ -72,7 +72,7 @@ function visit(all, pointer, present, safe) {
   const frames = new Map();
   all.forEach((item, i) => {
     if (!writes(item) || times.get(item.index) !== 1) return;
-    const [get, number, minus] = all.slice(Math.max(0, i - 3), i);
+    const [get, number, minus] = i < 3 ? [] : all.slice(i - 3, i);
     if (get?.code === 0x23 && get.index === pointer && number.code === 0x41 && number.index > 0 && minus.code === 0x6b) frames.set(item.index, number.index);
   });
   // What is known in each block that is open: how many bytes at a local and an offset.

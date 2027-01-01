@@ -71,7 +71,7 @@ def test_every_module_that_the_full_build_can_import_starts(toolchain, tmp_path_
 def test_files_are_only_below_tmp(toolchain, tmp_path_factory):
     folder = tmp_path_factory.mktemp("files")
     (folder / "files_app.py").write_text('''
-import os, pathlib, shutil, sys, tempfile
+import fcntl, os, pathlib, shutil, sys, tempfile
 def attempt(make):
     try: return repr(make())
     except OSError as error: return type(error).__name__
@@ -113,6 +113,14 @@ def own():
         os.ftruncate(file.fileno(), 1002)
         file.seek(998)
         found.append(file.read())
+    with open("/tmp/shared", "w+b", buffering=0) as file:
+        file.write(b"abcdef")
+        file.seek(0)
+        with os.fdopen(os.dup(file.fileno()), "r+b", buffering=0) as same, open("/tmp/shared", "rb", buffering=0) as other:
+            parts = [file.read(1), same.read(1), file.tell(), other.read(1)]
+            same.seek(4)
+            file.write(b"X")
+        found.append([*parts, file.read(), fcntl.fcntl(file, fcntl.F_DUPFD, 20)])
     before = os.path.exists("/tmp/stays")
     open("/tmp/stays", "w").close()
     return [*found, before, os.path.exists("/tmp/stays")]
@@ -127,7 +135,8 @@ def run(x): return repr([nothing(), own()])
         assert nothing == ["False", "False", "False", missing, "OSError", missing, "OSError", missing, missing, missing,
                            "'/data/a'", "'/'", "OSError", "False", "None"]  # fmt: skip
         assert own == [b"one\nTWO\nthree", ["in"], 13, False, "OSError", "one\nTWO\nthree", "FileExistsError", False,
-                       bytes([998 % 256, 999 % 256]), ["OSError"] * 5, bytes([998 % 256, 999 % 256, 0, 0]), False, True]  # fmt: skip
+                       bytes([998 % 256, 999 % 256]), ["OSError"] * 5, bytes([998 % 256, 999 % 256, 0, 0]),
+                       [b"a", b"b", 2, b"a", b"f", 20], False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):

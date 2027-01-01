@@ -168,6 +168,69 @@ def test_unsupported_dataclass_is_left_unchanged(options, body):
     """, 1)
 
 
+@pytest.mark.parametrize("before, factory, after", [
+    ("factory = list", "factory", "factory = dict"), ("def make(): made.append(1); return list", "make()", ""),
+    ("", "list", "list = dict"), ("", "list", ""), ("", "lambda: [1]", ""), ("", "lambda first=make_id(): [first]", ""),
+    ("import collections", "collections.OrderedDict", ""), ("class Holder: kind = list", "Holder.kind", "Holder.kind = dict"),
+    ("def change():\n            global list\n            list = dict", "list", "change()"),
+])
+def test_factories_of_a_dataclass_are_those_from_when_it_was_made(before, factory, after):
+    assert_same(f"""
+        import dataclasses
+        made = []
+        def make_id(): made.append(1); return len(made)
+        {before}
+        @dataclasses.dataclass
+        class A:
+            x: object = dataclasses.field(default_factory={factory})
+        {after}
+        def run(x): return A(), A(), A(3), made
+    """, 1)
+
+
+@pytest.mark.parametrize("name, body", [
+    ("list", "list: object = field(default_factory=list)"), ("b", "kind = list; b: object = field(default_factory=kind)"),
+    ("b", "list: int = 1; b: object = field(default_factory=lambda: list)"),
+])
+def test_factories_can_have_the_name_of_something_in_the_class(name, body):
+    assert_same(f"""
+        from dataclasses import dataclass, field
+        @dataclass
+        class A:
+            {body}
+        def run(x): return str(A().{name}), A()
+    """, 1)
+
+
+def test_dataclasses_with_ordinary_factories_are_still_written_out():
+    result = assert_same("""
+        from dataclasses import dataclass, field
+        @dataclass
+        class A:
+            x: list = field(default_factory=list)
+            y: list = field(default_factory=lambda: [1])
+        def run(x): return A()
+    """, 1)
+    assert "@dataclass" not in text(result)
+
+
+def test_dataclasses_can_contain_themselves():
+    assert_same("""
+        from dataclasses import dataclass
+        @dataclass
+        class A:
+            x: object = None
+        @dataclass
+        class B:
+            x: object
+        def run(x):
+            a, b = A(), A(B([]))
+            a.x = a
+            b.x.x.append(b)
+            return repr(a), repr(b), repr([a, a]), repr(A(A()))
+    """, 1, 2)
+
+
 def test_inherited_dataclass_is_left_unchanged():
     assert_same("""
         from dataclasses import dataclass
@@ -293,6 +356,57 @@ def test_conditions_run_as_much_as_before(test):
             if {test}: seen.append(2)
             return seen, 3 if {test} else 4
     """, 1)
+
+
+@pytest.mark.parametrize("imports, handlers", [
+    ("from math import nonexistent", "except ModuleNotFoundError: a = 1\nexcept ImportError: a = 2"),
+    ("import surely_not_a_module", "except ModuleNotFoundError: a = 1\nexcept ImportError: a = 2"),
+    ("import surely_not_a_module", "except ImportError: a = 1\nexcept ModuleNotFoundError: a = 2"),
+    ("from math import nonexistent", "except (ModuleNotFoundError, AttributeError): a = 1\nexcept (ValueError, ImportError): a = 2"),
+    ("import surely_not_a_module", "except ImportError as error: a = str(error)"),
+    ("from math import pi as a, nonexistent", "except ImportError: pass"),
+    ("import math; a = math.pi; import surely_not_a_module", "except ImportError: pass"),
+    ("import math as a; import surely_not_a_module", "except ImportError: a = a.pi"),
+    ("from math import pi as a", "except ImportError: a = 2"),
+])
+def test_imports_that_fail_go_to_the_right_handler(imports, handlers):
+    assert_same(f"try: {imports}\n{handlers}\ndef run(x): return a", 1)
+
+
+@pytest.mark.parametrize("statement", [
+    'unused = data.append("x")', 'unused: object = data.append("x")', 'unused = other = [data.append("x")]',
+    "unused = fill(data)", "unused = change()", "unused = outer()", "unused = setattr(holder, 'text', 'x')",
+    'unused = (data := ["x"])', 'unused = data.insert(0, "x")', "unused = holder.change()",
+    "if data == []: unused = data.append('x')", "unused = heapq.heappush(data, 'x')", "unused = [fill(data) for _ in 'ab']",
+])
+def test_assignments_stay_if_their_value_changes_something(statement):
+    assert_same(f"""
+        import heapq
+        class Holder:
+            text = ""
+            def change(self): self.text += "y"
+        holder = Holder()
+        data = []
+        def fill(x): x.append("x")
+        def change():
+            global data
+            data = ["x"]
+        def outer(): change()
+        {statement}
+        def run(x): return "".join(data) + holder.text
+    """, 1)
+
+
+def test_assignments_go_if_nothing_sees_what_their_value_changes():
+    result = assert_same("""
+        data = []
+        LIMIT = 5
+        def fill(x): x.append("x")
+        unused = fill(data)
+        other = str(LIMIT)
+        def run(x): return LIMIT
+    """, 1)
+    assert "unused" not in text(result) and "other" not in text(result)
 
 
 def test_import_of_absent_module_takes_the_other_branch():

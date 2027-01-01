@@ -9,10 +9,12 @@ that is not handled exactly stays as it is.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 import re._compiler
 import re._constants
 import re._parser
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -125,11 +127,58 @@ def known_value(test: ast.expr) -> bool | None:
     return None
 
 
+class Settled:
+    """Tells whether a name of a module always means the same."""
+
+    def __init__(self, tree: ast.Module):
+        self.bound: Counter[str] = Counter()
+        self.imported: set[str] = set()
+        self._count(tree, False)
+
+    def _count(self, node: ast.AST, again: bool) -> None:
+        """``again``: whether this can run more than once in the same scope."""
+        for part in ast.iter_child_nodes(node):
+            names = []
+            match part:
+                case ast.Name(id=name, ctx=ast.Store()):
+                    names = [name]
+                case ast.Name(id=name, ctx=ast.Del()):
+                    names = [name, name]
+                case ast.Global(names=changed) | ast.Nonlocal(names=changed):
+                    names = [*changed, *changed]
+                case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+                    names = [(alias.asname or alias.name).split(".")[0] for alias in aliases]
+                    self.imported.update(names)
+                case ast.arg(arg=name):
+                    names = [name]
+                case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+                    names = [name, name]
+                case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                    names = [name]
+            self.bound.update(names * (2 if again else 1))
+            loops = isinstance(part, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))
+            self._count(part, loops or (again and not isinstance(part, SCOPES)))
+
+    def factory(self, node: ast.expr, hidden: set[str]) -> bool:
+        """Whether a method can evaluate this each time, as if that was done only once."""
+        if isinstance(node, ast.Lambda):
+            # It looks up its names when it is called in any case.
+            own = {part.arg for part in ast.walk(node) if isinstance(part, ast.arg)}
+            names = {part.id for part in ast.walk(node) if isinstance(part, ast.Name)}
+            return not (node.args.defaults or node.args.kw_defaults or hidden & (names - own))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            return node.value.id in self.imported and self.factory(node.value, hidden)
+        if not isinstance(node, ast.Name) or node.id in hidden:
+            return False
+        return self.bound[node.id] == (0 if hasattr(builtins, node.id) else 1)
+
+
 class Simplify(ast.NodeTransformer):
     """Drop type information and docstrings, and expand generated classes."""
 
-    def __init__(self, options: Options, typing: dict[str, str]):
+    def __init__(self, options: Options, typing: dict[str, str], settled: Settled):
         self.options = options
+        self.settled = settled
         self.typing = typing
         self.dictionaries: set[str] = set()  # typed dictionaries of this module
 
@@ -168,7 +217,7 @@ class Simplify(ast.NodeTransformer):
             self.dictionaries.add(node.name)
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
-            expand_dataclass(node, self.options)
+            expand_dataclass(node, self.options, self.settled)
             expand_named_tuple(node, self.bases(node))
         self.generic_visit(node)
         if not self.options.annotations:
@@ -278,7 +327,7 @@ def without_fields(node: ast.ClassDef, fields, defaults: dict[str, ast.stmt] = {
     return body
 
 
-def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
+def expand_dataclass(node: ast.ClassDef, options: Options, settled: Settled) -> None:
     """Write out the methods that ``@dataclass`` would make."""
     call = next((d for d in node.decorator_list if last_name(d) == "dataclass"), None)
     if call is None:
@@ -289,7 +338,7 @@ def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
     frozen = [ast.unparse(item) for item in arguments] == ["frozen=True"]
     if fields is not None and not options.dataclass_fields and not node.bases and not node.keywords:
         if not arguments or frozen:
-            methods = dataclass_methods(node, fields, frozen)
+            methods = dataclass_methods(node, fields, frozen, settled)
     if methods is None:
         for item in node.body:
             if isinstance(item, ast.AnnAssign):
@@ -308,11 +357,18 @@ def expand_dataclass(node: ast.ClassDef, options: Options) -> None:
     node.decorator_list.remove(call)
 
 
-def dataclass_methods(node, fields, frozen: bool) -> list[ast.stmt] | None:
+def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.stmt] | None:
     parameters, assignments = ["self"], []
+    # A method cannot see what the body of its class sets, and its parameters hide other names.
+    hidden = {"self", "super"} | {
+        part.id for part in own_nodes(node.body) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)
+    }
+    hidden |= {name for name, _ in fields} | {item.name for item in node.body if isinstance(item, (*FUNCTIONS, ast.ClassDef))}
     for name, value in fields:
         if isinstance(value, ast.Call) and last_name(value) == "field":
             if [keyword.arg for keyword in value.keywords] != ["default_factory"]:
+                return None
+            if not settled.factory(value.keywords[0].value, hidden):
                 return None
             # Nobody passes the built-in ``super`` itself, so it means "not given".
             parameters.append(f"{name}=super")
@@ -343,8 +399,13 @@ def dataclass_methods(node, fields, frozen: bool) -> list[ast.stmt] | None:
     values = "".join(f"self.{name}, " for name in names)
     source = (
         f"def __init__({', '.join(parameters)}):\n    " + "\n    ".join(lines or ["pass"]) + "\n"
-        "def __repr__(self):\n"
-        f"    return f\"{{self.__class__.__qualname__}}({shown})\"\n"
+        # An object can contain itself.
+        "def __repr__(self, _running=set()):\n"
+        "    if id(self) in _running:\n        return \"...\"\n"
+        "    _running.add(id(self))\n"
+        "    try:\n"
+        f"        return f\"{{self.__class__.__qualname__}}({shown})\"\n"
+        "    finally:\n        _running.discard(id(self))\n"
         "def __eq__(self, other):\n"
         "    if self is other:\n        return True\n"
         "    if other.__class__ is self.__class__:\n"
@@ -526,7 +587,7 @@ def compile_pattern(pattern: str | bytes) -> str:
 
 def simplify(source: str, options: Options) -> ast.Module:
     tree = ast.parse(source)
-    tree = Simplify(options, typing_names(tree)).visit(tree)
+    tree = Simplify(options, typing_names(tree), Settled(tree)).visit(tree)
     if not options.docstrings and ast.get_docstring(tree, clean=False) is not None:
         tree.body = tree.body[1:]
     for node in ast.walk(tree):

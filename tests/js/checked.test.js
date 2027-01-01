@@ -28,6 +28,7 @@ for (const [name, code, safe] of [
   ["in a catch", `(try (do (call $call) ${read}) (catch_all ${read}))`, 0],
   ["before a try, in its catch", `${read} (try (do (call $call)) (catch_all ${read}))`, 1],
   ["after a catch that changes the address", `${read} (try (do (call $call)) (catch_all (local.set $x (i32.const 1)))) ${read}`, 0],
+  ["the stack pointer itself", `(local.set $z (global.get $sp)) (drop (i32.load (local.get $z)))`, 0],
   ["in its own part of the stack", `(local.set $z (i32.sub (global.get $sp) (i32.const 16))) (drop (i32.load offset=12 (local.get $z))) (drop (i32.load offset=16 (local.get $z)))`, 1],
 ]) {
   test(`reads without a check: ${name}`, { skip }, () => assert.equal(count(code), safe));

@@ -7,6 +7,7 @@
 #include <emscripten/console.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,13 +27,14 @@ struct own {
 };
 static struct own *own_files;
 
+/* What ``open`` makes. Numbers that are copies of each other share it, with its place. */
 static struct open_file {
-    char *path; /* NULL if this is not open */
+    char *path;
     char *data; /* of a file from files.js, or NULL */
     struct own *own;
     int64_t size, place;
-    int folder, flags;
-} files[MOST];
+    int folder, flags, users;
+} *files[MOST]; /* NULL if this number is not open */
 
 /* The whole path without ``.``, ``..`` and what means nothing. The first folder is /. */
 static char *plain(const char *path) {
@@ -94,7 +96,7 @@ static struct own *make(const char *name, int folder) {
 
 static struct open_file *find(int file) {
     file -= FIRST;
-    return file >= 0 && file < MOST && files[file].path ? &files[file] : NULL;
+    return file >= 0 && file < MOST ? files[file] : NULL;
 }
 
 static int describe_as(const char *name, int64_t size, int own, struct stat *result) {
@@ -199,18 +201,19 @@ static int open_plain(char *name, int flags) {
         return -ENOTDIR;
     }
     for (int i = 0; i < MOST; i++) {
-        if (files[i].path) {
+        if (files[i]) {
             continue;
         }
-        struct open_file opened = {.own = own, .size = size, .folder = size == FOLDER, .flags = flags};
+        struct open_file *opened = malloc(sizeof(*opened));
+        *opened = (struct open_file){.own = own, .size = size, .folder = size == FOLDER, .flags = flags, .users = 1};
         if (own) {
             own->users++;
             own->size = writes && (flags & O_TRUNC) ? 0 : own->size;
         } else if (size != FOLDER) {
-            opened.data = malloc(size + 1);
-            answer(file_take(name, opened.data));
+            opened->data = malloc(size + 1);
+            answer(file_take(name, opened->data));
         }
-        opened.path = strdup(name);
+        opened->path = strdup(name);
         files[i] = opened;
         return i + FIRST;
     }
@@ -440,17 +443,14 @@ __wasi_errno_t __wasi_fd_write(__wasi_fd_t file, const __wasi_ciovec_t *parts, s
     return 0;
 }
 
-static int duplicate(struct open_file *found) {
-    for (int i = 0; i < MOST; i++) {
-        if (!files[i].path) {
-            files[i] = *found;
-            files[i].path = strdup(found->path);
-            if (found->own) {
-                found->own->users++;
-            }
-            if (found->data) {
-                files[i].data = memcpy(malloc(found->size + 1), found->data, found->size);
-            }
+static int duplicate(struct open_file *found, int least) {
+    if (least < 0 || least >= MOST + FIRST) {
+        return -EINVAL;
+    }
+    for (int i = least < FIRST ? 0 : least - FIRST; i < MOST; i++) {
+        if (!files[i]) {
+            files[i] = found;
+            found->users++;
             return i + FIRST;
         }
     }
@@ -464,8 +464,13 @@ int __syscall_fcntl64(int file, int command, ...) {
     }
     switch (command) {
     case F_DUPFD:
-    case F_DUPFD_CLOEXEC:
-        return duplicate(found);
+    case F_DUPFD_CLOEXEC: {
+        va_list more;
+        va_start(more, command);
+        int least = va_arg(more, int);
+        va_end(more);
+        return duplicate(found, least);
+    }
     case F_GETFL:
         return found->flags & (O_ACCMODE | O_APPEND);
     case F_GETFD:
@@ -519,12 +524,16 @@ __wasi_errno_t __wasi_fd_close(__wasi_fd_t file) {
     if (!found) {
         return __WASI_ERRNO_BADF;
     }
+    files[file - FIRST] = NULL;
+    if (--found->users) {
+        return 0;
+    }
     free(found->path);
     free(found->data);
     if (found->own) {
         found->own->users--;
         release(found->own);
     }
-    *found = (struct open_file){0};
+    free(found);
     return 0;
 }

@@ -482,8 +482,17 @@ def registries(definition: ast.stmt, shared: bool = False) -> set[str]:
     return found
 
 
+def names_in_expressions(item: ast.stmt) -> set[str]:
+    """Names that an assignment sets with ``:=``."""
+    if not isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) or not item.value:
+        return set()
+    return {node.target.id for node in ast.walk(item.value) if isinstance(node, ast.NamedExpr)}
+
+
 def index(module: Module, body: list[ast.stmt]) -> None:
     for item in body:
+        for name in names_in_expressions(item):
+            module.scope[name].append(item)
         if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
             module.scope[item.name].append(item)
             if item.decorator_list or getattr(item, "bases", None) or getattr(item, "keywords", None):
@@ -513,6 +522,10 @@ def index(module: Module, body: list[ast.stmt]) -> None:
             module.always.append(item)
 
 
+# Errors that an import that fails does not raise.
+KNOWN_ERRORS = {"ModuleNotFoundError", "AttributeError", "OSError", "RuntimeError", "SyntaxError", "TypeError", "ValueError"}
+
+
 def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources) -> None:
     """Settle ``try: from _c_module import x`` / ``except ImportError``.
 
@@ -522,39 +535,57 @@ def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources)
     def absent(name: str) -> bool:
         return name not in c_modules and MODULE_ALIASES.get(name, name) not in sources
 
-    def outcome(item: ast.Try) -> bool | None:
-        """Whether the imports work, or None if this is another kind of block."""
+    def handler(item: ast.Try, error: str) -> ast.ExceptHandler | None:
+        """The handler for an error, or None if that is not certain."""
+        matches = {"ImportError", "Exception", "BaseException", error}
+        for one in item.handlers:
+            kinds = one.type.elts if isinstance(one.type, ast.Tuple) else [one.type]
+            names = {getattr(kind, "id", None) for kind in kinds}
+            if names & matches:
+                return None if one.name else one  # Its body may look at the error.
+            if not names <= KNOWN_ERRORS:
+                return None
+        return None
+
+    def outcome(item: ast.Try) -> list[ast.stmt] | None:
+        """What runs instead, or None if this is another kind of block."""
         catches = [ast.unparse(handler.type or ast.Constant(None)) for handler in item.handlers]
         expected = ("ImportError", "ModuleNotFoundError")
         if item.finalbody or not catches or not all(
             any(name in text for name in expected) for text in catches
         ):
             return None
+        ran: list[ast.stmt] = []
         for node in item.body:
             if isinstance(node, ast.Import):
-                if any(absent(alias.name) for alias in node.names):
-                    return False
-                if not all(alias.name in c_modules for alias in node.names):
-                    return None
+                for alias in node.names:
+                    if absent(alias.name):
+                        found = handler(item, "ModuleNotFoundError")
+                        return found and ran + found.body
+                    if alias.name not in c_modules:
+                        return None
+                    ran.append(ast.copy_location(ast.Import([alias]), node))
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 if absent(node.module):
-                    return False
-                if node.module not in c_modules:
-                    return None
-                present = c_modules[node.module]
+                    found = handler(item, "ModuleNotFoundError")
+                    return found and ran + found.body
+                present = c_modules.get(node.module)
                 if present is None:
                     return None  # What is in it is not known.
-                if any(alias.name != "*" and alias.name not in present for alias in node.names):
-                    return False
+                for alias in node.names:
+                    if alias.name != "*" and alias.name not in present:
+                        found = handler(item, "ImportError")
+                        return found and ran + found.body
+                    ran.append(ast.copy_location(ast.ImportFrom(node.module, [alias], 0), node))
             else:
                 return None
-        return True
+        return item.body + item.orelse
 
     def settle(body: list[ast.stmt]) -> list[ast.stmt]:
         settled = []
         for item in body:
-            if isinstance(item, ast.Try) and (works := outcome(item)) is not None:
-                settled += settle(item.body + item.orelse if works else item.handlers[0].body)
+            if isinstance(item, ast.Try) and (runs := outcome(item)) is not None:
+                settled += settle(runs)
             else:
                 settled.append(item)
         return [item for item in settled if not isinstance(item, ast.Pass)]
@@ -689,6 +720,10 @@ class Shaker:
         if not is_standard(name):
             for other, item in self._own_imports(module):
                 self._follow(self._registers_when_loaded(other), item, module)
+            for items in list(module.scope.values()):
+                for item in items:
+                    if isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and item.value:
+                        self._follow(self._changes([item.value], module), item, module)
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -753,7 +788,7 @@ class Shaker:
         if isinstance(function, ast.Attribute):
             target = self._module_of(function.value, module, {})
             root = function.value
-            while isinstance(root, (ast.Attribute, ast.Call)):
+            while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
                 root = root.func if isinstance(root, ast.Call) else root.value
             if target is None and isinstance(root, ast.Name):
                 found = self._definition(module, root.id)
@@ -765,6 +800,29 @@ class Shaker:
             if isinstance(definition, (*FUNCTIONS, ast.ClassDef)) and (places := registries(definition)):
                 self.decorators |= {id(node) for node in ast.walk(definition)}
                 keys |= places
+        return keys
+
+    def _changes(self, code: list, module: Module, seen: Set[int] = frozenset()) -> set[str | tuple[str, str]]:
+        """What the calls in some code can change, in the same form: objects that they get or
+        belong to, and what the functions that they call put something into."""
+        keys: set[str | tuple[str, str]] = set()
+        for node in own_nodes(code):
+            if not isinstance(node, ast.Call):
+                continue
+            keys |= self._registers_with(node.func, module)
+            for value in [*node.args, *(word.value for word in node.keywords)]:
+                value = value.value if isinstance(value, ast.Starred) else value
+                found = isinstance(value, ast.Name) and self._definition(module, value.id)
+                if found and any(holds_state(item) for item in found[0].scope[found[1]]):
+                    keys.add((found[0].name, found[1]))
+            # The functions that it calls can do the same.
+            found = isinstance(node.func, ast.Name) and self._definition(module, node.func.id)
+            for item in found[0].scope[found[1]] if found and not is_standard(found[0].name) else []:
+                if isinstance(item, FUNCTIONS) and id(item) not in seen:
+                    keys |= self._changes(item.body, found[0], seen | {id(item)})
+                    for part in own_nodes(item.body):
+                        if isinstance(part, ast.Global):
+                            keys |= {(found[0].name, name) for name in part.names}
         return keys
 
     def _registers_classes(self, item: ast.ClassDef, module: Module) -> Set[str]:
@@ -1248,6 +1306,11 @@ def with_stand_ins(body: list[ast.stmt]) -> list[ast.stmt]:
     start = next(i for i, item in enumerate(body) if id(item) in ids)
     start -= sum(id(item) in ids for item in body[:start])
     return [*result[:start], *place(line, gone[0]), *result[start:]]
+
+
+def holds_state(item: ast.stmt) -> bool:
+    """Whether a statement gives a name to something that can change."""
+    return isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and not isinstance(item.value, (ast.Constant, type(None)))
 
 
 def may_have_effects(node: ast.expr) -> bool:
