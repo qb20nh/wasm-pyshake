@@ -21,7 +21,7 @@ from hypothesis import strategies as st
 from hypothesis.errors import Flaky, NoSuchExample
 
 from wasm_pyshake.entry import Entry
-from wasm_pyshake.inputs import decode, encode
+from wasm_pyshake.inputs import as_sent, decode, encode
 from wasm_pyshake.link import RUNTIME
 
 NEVER = 0xFFFFFFFF
@@ -271,7 +271,7 @@ def smallest(entry: Entry, fails: Callable[[dict], bool], kwargs: dict) -> dict:
         database=None, deadline=None, max_examples=2000, suppress_health_check=list(HealthCheck)
     )
     strategy = st.tuples(*entry.strategies.values()).map(
-        lambda values: dict(zip(names, values, strict=True))
+        lambda values: as_sent(dict(zip(names, values, strict=True)))
     )
     failing = [kwargs]
 
@@ -294,7 +294,7 @@ class Corpus:
         self.folder = folder
 
     def load(self) -> list[dict]:
-        return [decode(path.read_bytes()) for path in sorted(self.folder.glob("*.marshal"))]
+        return [as_sent(decode(path.read_bytes())) for path in sorted(self.folder.glob("*.marshal"))]
 
     def add(self, kwargs: dict) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)

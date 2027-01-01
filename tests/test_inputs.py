@@ -6,6 +6,7 @@ from hypothesis import strategies as st
 
 from wasm_pyshake.entry import Entry
 from wasm_pyshake.inputs import Sampler, decode, encode
+from wasm_pyshake.verify import smallest
 
 
 def sampler(**strategies):
@@ -32,7 +33,7 @@ def test_from_bytes_gives_none_when_the_bytes_make_no_input():
         ({"x": st.lists(st.integers(0, 3), max_size=3)}, 85),
         ({"x": st.integers(0, 99).filter(lambda x: x % 2 == 0)}, 50),
         ({"x": st.integers(0, 9) | st.integers(5, 14)}, 15),
-        ({"x": st.sampled_from([1, 1.0, True])}, 3),
+        ({"x": st.sampled_from([1, 1.0, True])}, 2),
         ({}, 1),
     ],
 )
@@ -86,3 +87,15 @@ def test_sweeping_stays_inside_the_alphabet():
 
 def test_sweeping_needs_text():
     assert sampler(x=st.integers()).sweeping() == []
+
+
+def test_inputs_have_the_form_in_which_javascript_sends_them():
+    entry = Entry("app", "run", None, {"x": st.just((1.0, [(2.5, -0.0)], {"k": (3.0, "t")}, 1e300, True))})
+    (found,) = Sampler(entry).varied(1)
+    assert repr(found) == repr({"x": [1, [[2.5, -0.0]], {"k": [3, "t"]}, 1e300, True]})
+    assert repr(next(Sampler(entry).independent(0))) == repr(found)
+
+
+def test_the_simplest_wrong_input_has_that_form_too():
+    entry = Entry("app", "run", None, {"x": st.tuples(st.integers(0, 9))})
+    assert smallest(entry, lambda kwargs: kwargs["x"][0] > 3, {"x": [9]}) == {"x": [4]}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import marshal
+import math
 import random
 from collections.abc import Callable, Iterator
 from itertools import product
@@ -31,6 +32,25 @@ def encode(kwargs: dict) -> bytes:
     """The form in which arguments travel to the WebAssembly build."""
     check(kwargs)
     return marshal.dumps(kwargs, 2)
+
+
+# The largest whole number that JavaScript does not round.
+SAFE = 2**53 - 1
+
+
+def as_sent(value: object) -> object:
+    """The same value as it comes from JavaScript, which has no tuples, and no whole floats.
+
+    A build that was never measured with a list would be surprised by one.
+    """
+    kind = type(value)
+    if kind in (list, tuple):
+        return [as_sent(item) for item in value]
+    if kind is dict:
+        return {key: as_sent(item) for key, item in value.items()}
+    if kind is float and value.is_integer() and abs(value) <= SAFE and (value or math.copysign(1, value) > 0):
+        return int(value)
+    return value
 
 
 def decode(data: bytes) -> dict:
@@ -81,7 +101,7 @@ class Sampler:
         return test
 
     def _named(self, values: tuple) -> dict:
-        return dict(zip(self.names, values, strict=True))
+        return as_sent(dict(zip(self.names, values, strict=True)))
 
     def from_bytes(self, data: bytes) -> dict | None:
         """The input that these random bytes make, if they make one."""
@@ -141,7 +161,7 @@ class Sampler:
     def exhaustive(self, limit: int) -> list[dict] | None:
         """Every possible input, or None if there are more than ``limit``."""
         values = self._all(st.tuples(*self.strategies), limit)
-        return None if values is None else [self._named(value) for value in values]
+        return None if values is None else list({encode(item): item for item in map(self._named, values)}.values())
 
     def covering(self, limit: int, seed: int) -> list[dict]:
         """Every combination of the arguments with few values, with others drawn."""
