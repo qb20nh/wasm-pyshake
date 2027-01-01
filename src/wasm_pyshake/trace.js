@@ -22,6 +22,31 @@ const set = (index) => [0x21, index];
 export const isCopy = (code, reader, start) => code === 0xfc && reader.bytes[start + 1] === 10;
 export const isFill = (code, reader, start) => code === 0xfc && reader.bytes[start + 1] === 11;
 
+/**
+ * Leaves if all four or eight bytes at the address in a local are noted already, which
+ * nearly all are. Every note has one of its two lowest bits, so those tell.
+ */
+const unlessNoted = (limit, address, done) => [4, 8].flatMap((size) => {
+  const wide = size === 8;
+  const ones = wide ? [0x42, ...signed64(0x0101010101010101n)] : constant(0x01010101);
+  const load = [...get(address), wide ? 0x29 : 0x28, 0x40, 1, 0];
+  return [
+    ...get(2), ...constant(size), 0x46, ...get(address), ...constant(Math.max(limit - size, 0)), 0x4d, 0x71, 0x04, 0x40,
+    ...load, ...load, ...(wide ? [0x42, 1, 0x88, 0x84, ...ones, 0x83, ...ones, 0x51] : [0x41, 1, 0x76, 0x72, ...ones, 0x71, ...ones, 0x46]),
+    0x04, 0x40, ...done, 0x0f, 0x0b, 0x0b,
+  ];
+});
+const signed64 = (value) => {
+  const bytes = [];
+  for (;;) {
+    const low = Number(value & 127n);
+    value >>= 7n;
+    const end = (value === 0n && !(low & 64)) || (value === -1n && low & 64);
+    bytes.push(end ? low : low | 128);
+    if (end) return bytes;
+  }
+};
+
 /** Note that an instruction replaces data, given an address, an offset, a size and its number. */
 const replaces = (limit) => ({
   parameters: [I32, I32, I32, I32],
@@ -29,6 +54,7 @@ const replaces = (limit) => ({
   locals: [[1, I32]],
   body: [
     ...get(0), ...get(1), 0x6a, ...set(4),
+    ...unlessNoted(limit, 4, []),
     0x02, 0x40, 0x03, 0x40, // block, loop
     ...get(2), 0x45, 0x0d, 1, // no bytes left
     ...get(4), ...constant(limit), 0x4f, 0x0d, 1, // past the data
@@ -47,6 +73,7 @@ const marker = (note, limit, returns) => ({
   locals: [[1, I32]],
   body: [
     ...get(0), ...get(1), 0x6a, ...set(3),
+    ...unlessNoted(limit, 3, returns ? get(0) : []),
     0x02, 0x40, 0x03, 0x40, // block, loop
     ...get(2), 0x45, 0x0d, 1, // no bytes left
     ...get(3), ...constant(limit), 0x4f, 0x0d, 1, // past the data
