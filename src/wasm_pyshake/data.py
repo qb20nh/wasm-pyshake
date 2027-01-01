@@ -218,3 +218,38 @@ def strip_data(wasm: bytes, layout: Layout, numbers: Iterable[int]) -> bytes:
             count, body = write_memory(memory)
         parts.append((number, body))
     return join([(n, unsigned(count) if n == DATA_COUNT else body) for n, body in parts])
+
+
+def clear_freed(memory: bytearray, start: int) -> None:
+    """Zero what is left in blocks that the program gave back to ``malloc``.
+
+    Nobody may look at that. Otherwise a call that gets such a block would seem to replace
+    something. In memory, each block follows the one before, with its size and in the second
+    lowest bit whether it is in use. A free one starts with the lists of ``malloc``.
+    """
+    while start + 8 <= len(memory):
+        word = int.from_bytes(memory[start + 4 : start + 8], "little")
+        size = word & ~7
+        if size < 16 or start + size > len(memory):
+            break
+        if not word & 2 and size > FREE_HEAD:
+            memory[start + FREE_HEAD : start + size] = bytes(size - FREE_HEAD)
+        start += size
+
+
+FREE_HEAD = 32
+
+
+def first_block(memory: bytes, start: int) -> int:
+    """Where the blocks of ``malloc`` begin, which is a little after ``start``."""
+
+    def blocks(at: int) -> int:
+        count = 0
+        while at + 8 <= len(memory):
+            size = int.from_bytes(memory[at + 4 : at + 8], "little") & ~7
+            if size < 16 or at + size > len(memory):
+                break
+            count, at = count + 1, at + size
+        return count
+
+    return max(range(start, start + 24, 4), key=blocks)

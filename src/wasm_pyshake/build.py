@@ -101,6 +101,7 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
         *islice(sampler.independent(0), settings.samples),
     ]
     count = 0
+    more = sampler.independent(-1)
     for number in range(1, settings.rounds + 1):
         for generation in range(GENERATIONS):
             cases = explorer.explore(settings.seconds / GENERATIONS / 2)
@@ -115,11 +116,13 @@ def improve(entry: Entry, small: Small, settings: Settings) -> Result:
                 if outcome.blocks:
                     explorer.keep(case)
             waiting = []
+        small.feed, small.feed_seconds = more, settings.seconds
         small.write(settings.insurance, settings.mode)
 
         found = explorer.explore(settings.seconds / 4)
         guided = [case.kwargs for case in [*found, *(explorer.vary() for _ in range(20))]]
         fresh = list(islice(sampler.independent(number), settings.samples))
+        guided += getattr(small, "fed", [])
         say(f"Round {number}: checking {len(saved) + len(guided) + len(fresh):,} new inputs")
         outcomes = check(entry, small, [*saved, *guided, *fresh], settings)
         needy = [outcome.missing is not None for outcome in outcomes]

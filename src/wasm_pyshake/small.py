@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Iterator
 from functools import cached_property
+from itertools import islice
 from pathlib import Path
 
 from wasm_pyshake import blocks
 from wasm_pyshake.audit import Audit, audit, marks, notes
+from wasm_pyshake.audit import memory as data_of
 from wasm_pyshake.bundle import pack
-from wasm_pyshake.data import Layout, strip_data, without_notes
+from wasm_pyshake.data import Layout, clear_freed, first_block, strip_data, without_notes
 from wasm_pyshake.link import STACK
 from wasm_pyshake.prove import prove
 from wasm_pyshake.shake import Function, Line, Shaken, shake
@@ -65,6 +68,10 @@ class SmallBuild:
         self.exact = exact
         # What all measurements start from.
         self.source = "whole.wasm"
+        # More inputs for an exact build, how long to try them, and those that were useful.
+        self.feed: Iterator[dict] | None = None
+        self.feed_seconds = 0.0
+        self.fed: list[dict] = []
         self.finished = ("runtime.wasm", None) if exact else SMALL
 
     @cached_property
@@ -247,7 +254,12 @@ class SmallBuild:
         folder = self.folder
         memory, stack = folder / "memory", STACK
         run(folder, ("whole.wasm", "app.bin"), [], memory=str(memory), stack=stack, jobs=1)
-        self._guard("freeze", "whole.wasm", "started.wasm", self.layout.find("sbrk_val"), memory)
+        place = self.layout.find("sbrk_val")
+        image = bytearray(memory.read_bytes())
+        start = int.from_bytes(data_of((folder / "whole.wasm").read_bytes())[place : place + 4], "little")
+        clear_freed(image, first_block(image, start))
+        memory.write_bytes(image)
+        self._guard("freeze", "whole.wasm", "started.wasm", place, memory)
         source = "started.wasm"
         for number in range(PASSES):
             ran, found = marks(folder, source, None, self.inputs)
@@ -261,8 +273,31 @@ class SmallBuild:
         used, stores, found = notes(folder, "stripped.wasm", None, self.inputs)
         self._expect_same(found.outcomes)
         (folder / "used").write_bytes(used + stores)
+        self._feed(used, stores)
         self._guard("guard", "stripped.wasm", "runtime.wasm", folder / "used")
         self._expect_same(self.run(self.inputs, full=False))
+
+    def _feed(self, used: bytes, stores: bytes) -> None:
+        """Look for more data that inputs read, with many of them.
+
+        Few inputs are enough to find the code. But there is data for each small number, for
+        example, and an input with another one would need the full build. The calls are fast
+        now, so this tries many, and keeps those that read something new.
+        """
+        self.fed = []
+        end, count = time.monotonic() + self.feed_seconds, 16
+        while self.feed and time.monotonic() < end:
+            batch = list(islice(self.feed, count))
+            begin = time.monotonic()
+            more, also, found = notes(self.folder, "stripped.wasm", None, batch, seen=str(self.folder / "used"), end=len(used))
+            used, stores = bytes(map(max, used, more)), bytes(map(max, stores, also))
+            (self.folder / "used").write_bytes(used + stores)
+            useful = [(i, o) for i, o in zip(batch, found.outcomes, strict=True) if o.data and not o.missing]
+            self.fed += [i for i, o in zip(batch, found.outcomes, strict=True) if o.data or o.missing]
+            self.inputs += [i for i, _ in useful]
+            self.outcomes += [o for _, o in useful]
+            # Starting takes a while, so a batch should have work for some seconds.
+            count = max(16, min(4000, int(count * 8 / (time.monotonic() - begin))))
 
     def _guard(self, mode: str, source: str, target: str, *rest: Path | int) -> None:
         script = blocks.SCRIPT.with_name("guard.js")

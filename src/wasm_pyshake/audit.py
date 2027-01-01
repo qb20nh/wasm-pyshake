@@ -53,7 +53,7 @@ def memory(wasm: bytes) -> bytes:
     return bytes(next((read_memory(body) for number, body in sections(wasm) if number == DATA), b""))
 
 
-def _measure(folder: Path, name: str, app: str | None, inputs: list[dict], **what: bool) -> Measured:
+def _measure(folder: Path, name: str, app: str | None, inputs: list[dict], **what: bool | str) -> Measured:
     found = run(folder, (name, app), inputs, **what)
     (folder / name).unlink()
     return found
@@ -67,13 +67,13 @@ def marks(folder: Path, wasm: str, app: str | None, inputs: list[dict]) -> tuple
     return bytes(call != NEVER for call in found.first), found
 
 
-def notes(folder: Path, wasm: str, app: str | None, inputs: list[dict]) -> tuple[bytes, bytes, Measured]:
+def notes(folder: Path, wasm: str, app: str | None, inputs: list[dict], **more: str) -> tuple[bytes, bytes, Measured]:
     """For each byte of data, what the calls did with it, see runtime/node.js. And for each
     instruction that writes memory, whether it replaced data that nobody had read."""
     name = f"tracing-{wasm}"
     end = len(memory((folder / wasm).read_bytes()))
     subprocess.run(["node", blocks.SCRIPT.with_name("trace.js"), folder / wasm, folder / name, str(end)], check=True)
-    found = _measure(folder, name, app, inputs, used=True)
+    found = _measure(folder, name, app, inputs, used=True, **more)
     pages = max(1, -(-end // PAGE))
     return found.used[:end], found.used[pages * PAGE :], found
 

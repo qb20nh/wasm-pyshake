@@ -1,12 +1,13 @@
 """Links small C programs, and leaves out the data that nothing refers to."""
 
 import json
+import struct
 import subprocess
 
 import pytest
 
 from wasm_pyshake.blocks import constants
-from wasm_pyshake.data import Layout, strip_data
+from wasm_pyshake.data import Layout, clear_freed, strip_data
 from wasm_pyshake.toolchain import COMMON
 
 pytestmark = pytest.mark.slow
@@ -87,3 +88,16 @@ def test_drops_the_linkers_notes(program):
     whole = (program / "a.wasm").read_bytes()
     small = strip_data(whole, Layout(whole, (program / "a.map").read_text()), constants(program / "a.wasm"))
     assert b"reloc.CODE" in whole and b"reloc.CODE" not in small and b"linking" not in small
+
+
+def test_what_freed_memory_had_is_cleared():
+    def block(size, used, content):
+        head = struct.pack("<II", 0, size | (2 if used else 0) | 1)
+        return head + content.ljust(size - 8, b"\xaa")
+
+    memory = bytearray(64) + block(48, True, b"one") + block(64, False, b"links") + block(40, True, b"two") + bytes(100)
+    before = bytes(memory)
+    clear_freed(memory, 64)
+    assert memory[:112] == before[:112] and memory[176:] == before[176:]
+    assert memory[112:144] == before[112:144]  # The allocator keeps its lists of free blocks there.
+    assert memory[144:176] == bytes(32)

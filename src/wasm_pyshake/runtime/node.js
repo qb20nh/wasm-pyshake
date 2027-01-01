@@ -14,6 +14,7 @@
 //   functions  gets the Python functions that ran
 //   files      a file with the real place and the size of each file that the program can read
 //   opened     gets the ones that it opened
+//   seen       a file with such notes from before, whose data has an ``end``
 //   memory     gets the memory that the program has after it started
 //   python     a Python with Pillow, if the browser is to encode images. That does it here.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -59,6 +60,13 @@ const note = (index) => {
 // What was written before a call is not there any more after a reset.
 let atStart;
 const READ = 2;
+/** Visit all bytes of the words that are not zero, which are few. */
+const eachWord = (notes, visit) => {
+  const words = new Uint32Array(notes.buffer);
+  for (let word = 0; word < words.length; word++) {
+    if (words[word]) for (let i = word * 4; i < word * 4 + 4; i++) visit(i);
+  }
+};
 const startNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
   if (!atStart) {
@@ -66,22 +74,33 @@ const startNotes = () => {
     // What replaces data before the first call does that every time.
     new Uint8Array(instance.exports.stores.buffer).fill(0);
   }
-  for (let i = 0; i < notes.length; i++) if (notes[i] !== READ) notes[i] = atStart[i];
+  eachWord(notes, (i) => {
+    if (notes[i] !== READ) notes[i] = atStart[i];
+  });
 };
 const ran = new Set();
 const keepFunctions = (text = instance?.functionsRan() ?? "") => text.split("\n").forEach((line) => line && ran.add(line));
-let total, stores;
+let total = settings.seen && new Uint8Array(readFileSync(settings.seen)), stores;
 const keepNotes = () => {
   const notes = new Uint8Array(instance.exports.used.buffer);
-  total ??= new Uint8Array(notes.length);
-  for (let i = 0; i < notes.length; i++) {
-    if (!notes[i]) continue;
-    const note = notes[i] === READ ? 3 : atStart[i] ? 1 : 2;
-    if (note > total[i]) total[i] = note;
+  if (total?.length !== notes.length) {
+    const seen = total ?? [];
+    total = new Uint8Array(notes.length);
+    total.set(seen.subarray?.(0, settings.end) ?? seen);
   }
+  let found = 0; // bytes that no call before this one read
+  eachWord(notes, (i) => {
+    if (!notes[i]) return;
+    const note = notes[i] === READ ? 3 : atStart[i] ? 1 : 2;
+    if (note === 3 && total[i] !== 3) found++;
+    if (note > total[i]) total[i] = note;
+  });
   const own = new Uint8Array(instance.exports.stores.buffer);
   stores ??= new Uint8Array(own.length);
-  own.forEach((note, i) => note && (stores[i] = 1));
+  eachWord(own, (i) => {
+    if (own[i]) stores[i] = 1;
+  });
+  return found;
 };
 
 // Node cannot encode images. stills.py makes the same kinds of files as a browser.
@@ -193,7 +212,7 @@ for (let position = 0; position < data.length; ) {
   index = lines.length;
   blocks = 0;
   const line = await call(data.subarray(position - size, position));
-  if (used && instance) keepNotes();
+  if (used && instance) line.data = keepNotes();
   if (cover && instance) line.blocks = blocks + note(index);
   lines.push(line);
 }
