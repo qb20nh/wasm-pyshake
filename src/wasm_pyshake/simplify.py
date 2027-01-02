@@ -52,6 +52,7 @@ class Options:
     docstrings: bool = False
     annotations: bool = False
     dataclass_fields: bool = False
+    protocols: bool = False
 
 
 def parse_statements(source: str) -> list[ast.stmt]:
@@ -323,11 +324,16 @@ class Simplify(ast.NodeTransformer):
     def visit_ClassDef(self, node):
         if self.typed(node.name):
             return place(parse_statements(f"{node.name} = dict"), node)[0]
+        # ``isinstance`` looks at what such a protocol and its bases have.
+        checked = "Protocol" in self.bases(node) and (self.options.protocols or is_checked(node))
+        for item in node.body if checked else []:
+            if isinstance(item, ast.AnnAssign):
+                item.needed = True
         if not self.options.annotations:
             expand_dataclass(node, self.options, self.settled)
             expand_named_tuple(node, self.bases(node), self.settled, self.options)
         self.generic_visit(node)
-        if not self.options.annotations:
+        if not self.options.annotations and not checked:
             drop_type_bases(node, self.bases(node))
         if not self.options.docstrings:
             drop_docstring(node)
@@ -385,13 +391,12 @@ class Simplify(ast.NodeTransformer):
         return node
 
 
-def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
-    """Remove ``Generic`` and ``Protocol``, which only mean something to type checkers.
+def is_checked(node: ast.ClassDef) -> bool:
+    return any(last_name(item) == "runtime_checkable" for item in node.decorator_list)
 
-    Checking against a protocol does need them.
-    """
-    if any(last_name(item) == "runtime_checkable" for item in node.decorator_list):
-        return
+
+def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
+    """Remove ``Generic`` and ``Protocol``, which only mean something to type checkers."""
     if node.name == "Protocol":
         return  # In ``typing`` itself, which looks for this base.
     kept, subscripted = [], False

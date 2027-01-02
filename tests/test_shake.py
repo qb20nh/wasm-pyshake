@@ -1,7 +1,7 @@
 import ast
 
 import pytest
-from shaking import assert_same, outcomes, shaken, stdlib
+from shaking import assert_same, host_c_modules, outcomes, shaken, stdlib
 
 from wasm_pyshake.shake import shake
 from wasm_pyshake.simplify import Settled, simplify
@@ -1384,3 +1384,36 @@ def test_members_of_an_enum_are_plain_defaults():
     tree = ast.parse("import enum\nclass E(enum.Enum): A = 1\nclass D: A = make()\n")
     plain = Settled(tree).is_plain
     assert plain(ast.parse("E.A", mode="eval").body) and not plain(ast.parse("D.A", mode="eval").body)
+
+
+@pytest.mark.parametrize("source", [
+    "from typing import Protocol, runtime_checkable\n@runtime_checkable\nclass P(Protocol):\n    x: int\n    def go(self): ...",
+    "import typing as t\n@t.runtime_checkable\nclass P(t.Protocol):\n    x: int\n    y: 'str'\n    def go(self): ...",
+    "from typing import Protocol, runtime_checkable as check\nclass Q(Protocol):\n    x: int\n@check\nclass P(Q, Protocol):\n    def go(self): ...",
+    "from typing import Protocol, runtime_checkable\nfrom other import Q\n@runtime_checkable\nclass P(Q, Protocol):\n    def go(self): ...",
+    "from typing import Generic, Protocol, TypeVar, runtime_checkable\nT = TypeVar('T')\n@runtime_checkable\nclass P(Protocol[T]):\n    x: T\n    def go(self): ...",
+])
+def test_protocols_that_are_checked_keep_their_annotations(source):
+    assert_same(f"""
+{source}
+class Empty: pass
+class Only:
+    def go(self): pass
+class Full(Only): x = 1
+def run(x): return [isinstance(item(), P) for item in (Empty, Only, Full)]
+""", 1, other="from typing import Protocol\nclass Q(Protocol):\n    x: int")  # fmt: skip
+
+
+@pytest.mark.parametrize("define", [
+    "def unused(value=state.append('x')): pass\ncallbacks = [unused]", "def unused(*, value=state.append('x')): pass\ncallbacks = [unused]",
+    "class A:\n    def unused(self, value=state.append('x')): pass\ncallbacks = [A]", "def unused(value=state.append('x')): pass\ncallbacks = [1]",
+    "class A:\n    state.append('x')\n    def unused(self): pass\ncallbacks = [1]", "class A:\n    y = state.append('x')\ncallbacks = [1]",
+])
+def test_defaults_run_although_nobody_calls_the_function(define):
+    source = f"state = []\n{define}\ndef run(x): return len(callbacks), state\n"
+    assert_same(source, 1)
+    # The same after a measurement in which only ``run`` ran.
+    sources, packages = stdlib()
+    line = source.splitlines().index("def run(x): return len(callbacks), state") + 1
+    result = shake([("app", "run")], sources | {"app": source}, packages, host_c_modules(), ran={("app", "run", line)})
+    assert outcomes({"app": ast.unparse(result.modules["app"])}, [1]) == outcomes({"app": source}, [1])

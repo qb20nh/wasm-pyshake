@@ -161,6 +161,7 @@ def shake(
             needed.docstrings or options.docstrings,
             needed.annotations or options.annotations,
             needed.dataclass_fields or options.dataclass_fields,
+            needed.protocols or options.protocols,
         )
         if options == shaker.modules.options:
             return shaker.outcome()
@@ -259,10 +260,26 @@ def empty_unused(
         if (module, node.name, line) not in ran and not stays:
             node.body = [*docstring(node), left_out(node, module, node.name, line, named)]
             seen = node.name in touched or (module, node.name, line) in looked_at
-            if not node.decorator_list and not seen:
+            if not node.decorator_list and not seen and not any(map(may_have_effects, defaults_of(node))):
                 node.gone = f"{module}\t{node.name}\t{line}".encode() if named else True
         elif any((module, item.lineno) in lines for item in node.body):
             empty_branches(node, module, lines, named)
+
+
+def defaults_of(node: ast.AST) -> list[ast.expr]:
+    """What Python evaluates for its parameters when it makes a function."""
+    return [value for value in [*node.args.defaults, *node.args.kw_defaults] if value]
+
+
+def run_by_definition(item: ast.stmt) -> list[ast.AST]:
+    """What a module-level definition runs, besides its decorators."""
+    if isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        return [item.value] if item.value else []
+    if isinstance(item, FUNCTIONS):
+        return defaults_of(item)
+    if isinstance(item, ast.ClassDef):
+        return [part for member in item.body for part in ([member] if not isinstance(member, (*FUNCTIONS, ast.ClassDef)) else run_by_definition(member))]
+    return []
 
 
 def names_touched(tree: ast.Module) -> set[str]:
@@ -277,7 +294,7 @@ def names_touched(tree: ast.Module) -> set[str]:
         if isinstance(node, SCOPES):
             # Only these run when a function is made.
             stack += getattr(node, "decorator_list", [])
-            stack += [value for value in [*node.args.defaults, *node.args.kw_defaults] if value]
+            stack += defaults_of(node)
             continue
         found = [node.value] if isinstance(node, ast.Attribute) else node.args if isinstance(node, ast.Call) else []
         names |= {item.id for item in found if isinstance(item, ast.Name)}
@@ -705,6 +722,7 @@ class Shaker:
             docstrings="__doc__" in self.reads,
             annotations=bool(self.reads & {"__annotations__", "__annotate__", *ANNOTATION_READERS}),
             dataclass_fields=reads_fields,
+            protocols="runtime_checkable" in self.reads,
         )
 
     def use_module(self, name: str) -> None:
@@ -735,10 +753,10 @@ class Shaker:
                 self._follow(self._registers_when_loaded(other), item, module)
             for items in list(module.scope.values()):
                 for item in items:
-                    if isinstance(item, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and item.value:
-                        keys = self._changes([item.value], module)
-                        if keys and not self._describes_inputs(item.value, module):
-                            self._follow(keys, item, module)
+                    runs = run_by_definition(item)
+                    keys = self._changes(runs, module)
+                    if keys and not any(self._describes_inputs(part, module) for part in runs):
+                        self._follow(keys, item, module)
         for wanted in sorted(self.names & module.scope.keys()):
             self.use_name(module, wanted)
         if name in self.passed:
@@ -1022,6 +1040,8 @@ class Shaker:
                     self.reflection.add((module.name, node.lineno, name))
             case ast.Name(id=name) if name in ANNOTATION_READERS and name not in local:
                 self.reads.add(name)
+            case ast.ImportFrom(names=aliases):
+                self.reads |= {"runtime_checkable"} & {alias.name for alias in aliases}
             case ast.Call(func=ast.Name(id=name)) if name in REFLECTION and name not in local:
                 self.reflection.add((module.name, node.lineno, f"{name}()"))
 
@@ -1209,6 +1229,8 @@ class Shaker:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
                 replaces = node.bases and item.name in self.c_members
                 replaces = replaces or id(node) in self.whole_classes
+                if isinstance(item, FUNCTIONS) and not is_standard(module.name):
+                    replaces = replaces or any(map(may_have_effects, defaults_of(item)))
                 replaces = replaces or (self.looks_through and not is_standard(module.name))
                 if is_dunder(item.name) or item.name in self.attributes or replaces or local:
                     self._keep_inside(item, module, inner)
