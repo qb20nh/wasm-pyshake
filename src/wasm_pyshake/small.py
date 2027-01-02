@@ -11,7 +11,7 @@ from itertools import islice
 from pathlib import Path
 
 from wasm_pyshake import blocks
-from wasm_pyshake.audit import READ, Audit, audit, marks, notes
+from wasm_pyshake.audit import READ, Audit, audit, marks, merged, notes
 from wasm_pyshake.audit import memory as data_of
 from wasm_pyshake.bundle import pack
 from wasm_pyshake.data import Layout, clear_freed, first_block, strip_data, without_notes
@@ -361,7 +361,7 @@ class SmallBuild:
             if not stopped:
                 continue
             more, also, found = notes(self.folder, "stripped.wasm", None, stopped, seen=str(notes_file), end=len(used))
-            used, stores = bytes(map(max, used, more)), bytes(map(max, stores, also))
+            used, stores = merged(used, more), merged(stores, also)
             notes_file.write_bytes(used + stores)
             self.fed += stopped
             useful = [(i, o) for i, o in zip(stopped, found.outcomes, strict=True) if o.data and not o.missing and o.memory < self.most * 2]

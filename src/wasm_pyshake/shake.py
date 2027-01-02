@@ -321,6 +321,16 @@ def empty_branches(function, module: str, lines: Set[Line], named: bool) -> None
                 block += place(keep, block[0])
 
 
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def outside_comprehensions(body: list) -> list[ast.AST]:
+    """The nodes of a function, without the targets of comprehensions, which have a scope of their own."""
+    nodes = list(own_nodes(body))
+    targets = {id(part) for node in nodes if isinstance(node, ast.comprehension) for part in ast.walk(node.target)}
+    return [node for node in nodes if id(node) not in targets]
+
+
 def names_bound(nodes: Iterable[ast.AST]) -> set[str]:
     """The names that these parts of a function set."""
     names = set()
@@ -655,6 +665,7 @@ class Shaker:
         self.attributes: set[str] = set()
         # Methods waiting for someone to use their name.
         self.waiting: dict[str, list] = defaultdict(list)
+        self.whole_classes: set[int] = set()  # those whose methods all stay
         # Modules that are passed around as values, so any name can be read from them.
         self.passed: set[str] = set()
         self.queue: list = []
@@ -1068,6 +1079,17 @@ class Shaker:
             # Any name can be read from what this gives.
             for name in list(module.scope):
                 self.use_name(module, name)
+        elif isinstance(node, COMPREHENSIONS):
+            # Only the first of what it goes through is evaluated outside.
+            first = node.generators[0].iter
+            self._visit(first, module, local)
+            targets = (part for item in node.generators for part in ast.walk(item.target) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store))
+            inner = local | dict.fromkeys(part.id for part in targets)
+            for child in ast.iter_child_nodes(node):
+                for part in ast.iter_child_nodes(child) if isinstance(child, ast.comprehension) else [child]:
+                    if part is not first:
+                        self._visit(part, module, inner)
+            return
         elif isinstance(node, ast.keyword) and node.arg:
             self.use_attribute(node.arg)
         elif isinstance(node, ast.MatchClass):
@@ -1180,11 +1202,13 @@ class Shaker:
         for item in [*node.decorator_list, *node.bases, *node.keywords]:
             self._visit(item, module, local)
         # These are not missing in the module.
-        own = names_bound(own_nodes(node.body)) - module.scope.keys()
+        own = names_bound(outside_comprehensions(node.body)) - module.scope.keys()
+        self._keep_what_fallbacks_hide(node, module)
         inner = dict.fromkeys(own) | local
         for item in node.body:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
                 replaces = node.bases and item.name in self.c_members
+                replaces = replaces or id(node) in self.whole_classes
                 replaces = replaces or (self.looks_through and not is_standard(module.name))
                 if is_dunder(item.name) or item.name in self.attributes or replaces or local:
                     self._keep_inside(item, module, inner)
@@ -1197,6 +1221,34 @@ class Shaker:
                 for part in ast.walk(item):
                     if isinstance(part, ast.Name):
                         self.use_attribute(part.id)
+
+    def _keep_what_fallbacks_hide(self, node: ast.ClassDef, module: Module) -> None:
+        """Keep all methods of a class and its bases if ``__getattr__`` would answer for missing ones."""
+        line: dict[int, tuple[ast.ClassDef, Module]] = {}
+        waiting = [(node, module)]
+        while waiting:
+            item, place = waiting.pop()
+            if id(item) in line:
+                continue
+            line[id(item)] = item, place
+            for base in item.bases:
+                owner, name = place, getattr(base, "id", None)
+                if isinstance(base, ast.Attribute):
+                    owner, name = self.modules.get(self._module_of(base.value, place, {})), base.attr
+                found = owner and name and self._definition(owner, name)
+                if found:
+                    waiting += [(part, found[0]) for part in found[0].scope[found[1]] if isinstance(part, ast.ClassDef)]
+        members = {part.name for item, _ in line.values() for part in item.body if isinstance(part, FUNCTIONS)}
+        if not members & {"__getattr__", "__getattribute__"}:
+            return
+        for item, _ in line.values():
+            if id(item) not in self.whole_classes:
+                self.whole_classes.add(id(item))
+                # Those of a class that was there before this one are not kept yet.
+                for part in item.body:
+                    for other in list(self.waiting.get(getattr(part, "name", None), ())):
+                        if other[0] is part:
+                            self._keep_inside(*other)
 
     def _keep_inside(self, item: ast.stmt, module: Module, local) -> None:
         """Keep a member of a class, which can use the names around the class."""
@@ -1222,7 +1274,7 @@ class Shaker:
         shared: set[str] = set()
         imported: dict[str, str | None] = {}
         body = node.body if isinstance(node.body, list) else [node.body]
-        for item in own_nodes(body):
+        for item in outside_comprehensions(body):
             if isinstance(item, ast.Global):
                 shared.update(item.names)
             elif isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):

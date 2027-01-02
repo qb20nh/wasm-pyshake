@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 from shaking import shaken
 
-from wasm_pyshake.bundle import bloom, bloom_has, host_c_modules, pack, read_sources, unpack
+from wasm_pyshake.bundle import bloom, bloom_has, host_c_modules, pack, read_files, read_sources, unpack
 from wasm_pyshake.shake import resolve_c_modules
+from wasm_pyshake.whole import package_folder
 
 
 def test_bloom_has_every_removed_name():
@@ -139,3 +140,22 @@ def test_sources_can_have_any_encoding_that_python_reads(tmp_path):
     (tmp_path / "broken.py").write_bytes(b"x = '\xe9'\n")
     sources, _ = read_sources([tmp_path])
     assert sources == {"marked": "x = '가'\n", "latin": "# coding: latin-1\nx = 'é'\n"}
+
+
+@pytest.mark.parametrize("name, modules", [
+    ("pack.sub", {"pack", "pack.sub", "pack.sub.more"}), ("pack.single", {"pack", "pack.sub", "pack.sub.more", "pack.single"}),
+    ("space.inner", {"space", "space.inner"}), ("alone", {"alone"}),
+])
+def test_packages_can_be_named_with_dots(tmp_path, monkeypatch, name, modules):
+    for path, text in {
+        "pack/__init__.py": "x = 1", "pack/sub/__init__.py": "", "pack/sub/more.py": "", "pack/single.py": "", "pack/sub/data.txt": "text",
+        "space/inner/__init__.py": "", "space/other/__init__.py": "", "alone.py": "",
+    }.items():  # fmt: skip
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    monkeypatch.syspath_prepend(tmp_path)
+    folder = package_folder(name)
+    sources, _ = read_sources([folder])
+    assert sources.keys() >= modules and "space.other" not in sources
+    assert sources.get("pack", "x = 1") == "x = 1"
+    assert ("/lib/pack/sub/data.txt" in read_files([folder])) == name.startswith("pack")

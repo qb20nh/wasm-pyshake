@@ -137,7 +137,8 @@ static PyObject *stand_in_call(PyObject *self, PyObject *arguments, PyObject *ke
     stop_at(self);
 }
 static PyObject *stand_in_get(PyObject *self, PyObject *object, PyObject *type) {
-    return Py_NewRef(self);
+    /* Only calling the method, or looking at its function, needs what was left out. */
+    return object ? PyMethod_New(self, object) : Py_NewRef(self);
 }
 static PyObject *stand_in_attribute(PyObject *self, PyObject *name) {
     if (PyUnicode_EqualToUTF8(name, "__class__")) {
@@ -415,9 +416,10 @@ EMSCRIPTEN_KEEPALIVE enum kind start_python(const unsigned char *bundle) {
     return function ? BYTES : keep_error();
 }
 
-/* Call the entry function. ``data`` has a dict with its arguments. */
-EMSCRIPTEN_KEEPALIVE enum kind call(const char *data, Py_ssize_t size) {
+/* Call the entry function. ``data`` has a dict with its arguments, and this frees it. */
+EMSCRIPTEN_KEEPALIVE enum kind call(char *data, Py_ssize_t size) {
     PyObject *arguments = PyMarshal_ReadObjectFromString(data, size);
+    free(data);
     PyObject *empty = PyTuple_New(0);
     PyObject *value = arguments ? PyObject_Call(function, empty, arguments) : NULL;
     Py_DECREF(empty);
@@ -441,9 +443,13 @@ EMSCRIPTEN_KEEPALIVE enum kind call(const char *data, Py_ssize_t size) {
 }
 
 /* A copy, because short strings are a part of the data of the program: exact builds
- * notice when C code reads data that is missing, but not when JavaScript does. */
+ * notice when C code reads data that is missing, but not when JavaScript does. It is good
+ * until the next one. */
 EMSCRIPTEN_KEEPALIVE const char *result_data(void) {
+    static char *copy;
     Py_ssize_t size = PyBytes_GET_SIZE(result);
-    return memcpy(malloc(size + 1), PyBytes_AS_STRING(result), size);
+    free(copy);
+    copy = malloc(size + 1);
+    return memcpy(copy, PyBytes_AS_STRING(result), size);
 }
 EMSCRIPTEN_KEEPALIVE Py_ssize_t result_size(void) { return PyBytes_GET_SIZE(result); }

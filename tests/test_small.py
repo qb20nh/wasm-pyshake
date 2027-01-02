@@ -133,6 +133,8 @@ def run(way, x):
             return str(described.__doc__)
         case "copied docstring":
             return str(functools.wraps(described)(lambda: 1).__doc__)
+        case "bound":
+            return type(Shape().side).__name__ + type(Shape.side).__name__
         case "own docstring":
             return str(wrapper.__doc__)
         case "docstring in an object":
@@ -183,7 +185,7 @@ def test_measured_inputs_need_only_the_small_build(built):
     ("plain", 10**30, str(10**30 + 1)), ("module", 0, "found"),
     ("methods", 1, "shape"), ("function name", 0, "handler_a"), ("same", 0, "False"),
     ("set attribute", 0, "kept"), ("docstring", 0, "What it does"), ("look", 0, "handler_aTruehandler_b"), ("copied docstring", 0, "What it does"),
-    ("docstring in an object", 0, "What it does"), ("own docstring", 0, "About the wrapper"),
+    ("docstring in an object", 0, "What it does"), ("own docstring", 0, "About the wrapper"), ("bound", 0, "methodfunction"),
     ("is function", 0, "True"), ("enum", 1, "RED,BLUE"), ("enum", 0, "red"),
 ])  # fmt: skip
 def test_missing_code_reruns_with_the_full_build(built, way, x, result):
@@ -237,13 +239,13 @@ def test_learning_an_input_makes_the_small_build_enough(toolchain, built, tmp_pa
         toolchain, Entry("paths_app", "run", None, {}), [folder], [], tmp_path_factory.mktemp("again")
     )
     small = SmallBuild(toolchain, whole)
-    ways = ["getattr", "swallowed", "hasattr", "import", "c", "collect", "docstring", "copied docstring", "own docstring"]
+    ways = ["getattr", "swallowed", "hasattr", "import", "c", "collect", "docstring", "copied docstring", "own docstring", "bound"]
     small.add([call("plain", 1), *(call(way, 2) for way in ways)])
     small.measure()
     small.write(insurance=0)
     found = outcome(whole.folder, *(call(way, 2) for way in ways))
     assert [item.missing for item in found] == [None] * len(ways)
-    assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True", "What it does", "What it does", "About the wrapper"]
+    assert [item.result for item in found] == ["bb", "bb", "True", "5", "0.2846828704729196", "True", "What it does", "What it does", "About the wrapper", "methodfunction"]
 
 
 @pytest.fixture(scope="module")

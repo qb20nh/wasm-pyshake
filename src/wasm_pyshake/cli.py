@@ -69,6 +69,8 @@ def run_build(options: argparse.Namespace) -> None:
     if options.compare:
         module, _, name = options.compare.partition(":")
         same = getattr(importlib.import_module(module), name)
+    # A recipe is for all of a package, also if only a module of it is named.
+    options.package = [top if (top := name.partition(".")[0]) in RECIPES else name for name in options.package]
     recipes = with_needs(options.package)
     folders = [package_folder(name) for name in options.package if name not in RECIPES]
 

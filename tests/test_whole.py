@@ -150,6 +150,11 @@ def own():
         open(f"{folder}/one/in/child", "w").close()
         found.append([*parts, child(), os.listdir(file)])
         os.close(file)
+    with tempfile.TemporaryFile() as one, tempfile.TemporaryFile() as two, open("/tmp/first", "w") as first:
+        same = [os.path.samestat(os.fstat(a.fileno()), os.fstat(b.fileno())) for a, b in ((one, two), (one, one), (one, first))]
+        number = os.stat("/tmp/first").st_ino
+        os.rename("/tmp/first", "/tmp/second")
+        found.append(same + [os.stat("/tmp/second").st_ino == number == os.fstat(first.fileno()).st_ino])
     before = os.path.exists("/tmp/stays")
     open("/tmp/stays", "w").close()
     return [*found, before, os.path.exists("/tmp/stays")]
@@ -170,7 +175,7 @@ def run(x): return repr([nothing(), own()])
                         ["empty", "file", "full", "full/a", "full/in", "full/in/b", "other"]],
                        ["None", "None", ["file", "other", "other/a", "other/in", "other/in/b"], "full/in/b"],
                        ["None", "OSError", True], ["None", "OSError", True], ["OSError", False, "OSError", ["a"]],
-                       ["0", "0", ["child"], True, missing, []], False, True]  # fmt: skip
+                       ["0", "0", ["child"], True, missing, []], [False, True, False, True], False, True]  # fmt: skip
 
 
 def test_every_call_has_the_same_time_and_random_numbers(toolchain, tmp_path_factory):
@@ -267,3 +272,12 @@ def test_nothing_about_the_computer_or_the_browser_reaches_the_program(toolchain
     monkeypatch.setenv("LC_ALL", "ko_KR.UTF-8")
     (outcome,) = run(folder / "out", ("whole.wasm", "full.bin"), [{"x": 1}]).outcomes
     assert json.loads(outcome.result) == {"HOME": "/", "LANG": "C.UTF-8", "PATH": "/", "PWD": "/"}
+
+
+def test_memory_does_not_grow_while_a_build_looks_for_functions(toolchain, tmp_path):
+    # No call resets memory then, as the notes must stay.
+    (tmp_path / "large_app.py").write_text("def run(data, size): return bytes(size)")
+    build_whole(toolchain, Entry("large_app", "run", None, {}), [tmp_path], [], tmp_path / "out")
+    for kwargs in ({"data": b"", "size": 10 << 20}, {"data": bytes(10 << 20), "size": 1}):
+        outcomes = run(tmp_path / "out", ("whole.wasm", "full.bin"), [kwargs] * 6, functions=True, jobs=1).outcomes
+        assert outcomes[-1].memory - outcomes[1].memory < 15 << 20

@@ -35,12 +35,23 @@ STAND_INS = {
 
 
 def package_folder(name: str) -> tuple[Path, str]:
-    """The folder that has an installed package."""
-    spec = importlib.util.find_spec(name)
-    if spec is None or not spec.origin:
+    """The folder from which Python imports an installed package, and the path of it in there.
+
+    For ``package.module`` this is all of ``package``, which Python loads first. Some packages
+    share a folder that is none itself, and then only the one with this name counts.
+    """
+    parts = name.split(".")
+    try:
+        found = importlib.util.find_spec(name)
+    except ModuleNotFoundError:
+        found = None
+    if found is None or not found.origin:
         sys.exit(f"There is no installed package named {name}")
+    specs = (importlib.util.find_spec(".".join(parts[: i + 1])) for i in range(len(parts)))
+    depth, spec = next((i, spec) for i, spec in enumerate(specs) if spec.origin)
     path = Path(spec.origin)
-    folder = path.parent.parent if path.name == "__init__.py" else path.parent
+    folder = path.parents[depth + (path.name == "__init__.py")]
+    name = "/".join(parts[: depth + 1])
     compiled = [*(folder / name).rglob("*.so"), *(folder / name).rglob("*.pyd")]
     if compiled:
         print(f"{name} has compiled modules without a recipe, such as {compiled[0].name}")

@@ -25,6 +25,7 @@ struct own {
     char *data;
     int64_t size, room;
     int folder, users;
+    uint32_t number; /* stays the same under another name, and without one */
 };
 static struct own *own_files;
 
@@ -105,6 +106,8 @@ static struct own *make(const char *name, int folder) {
     struct own *item = calloc(1, sizeof(*item));
     item->path = strdup(name);
     item->folder = folder;
+    static uint32_t last;
+    item->number = ++last;
     item->next = own_files;
     return own_files = item;
 }
@@ -114,9 +117,9 @@ static struct open_file *find(int file) {
     return file >= 0 && file < MOST ? files[file] : NULL;
 }
 
-static int describe_as(const char *name, int64_t size, int own, struct stat *result) {
+static int describe_as(const char *name, int64_t size, struct own *own, struct stat *result) {
     memset(result, 0, sizeof(*result));
-    result->st_mode = (size == FOLDER ? S_IFDIR | 0555 : S_IFREG | 0444) | (own ? 0222 : 0);
+    result->st_mode = (size == FOLDER ? S_IFDIR | 0555 : S_IFREG | 0444) | (own || !strcmp(name, "/tmp") ? 0222 : 0);
     result->st_size = size == FOLDER ? 0 : size;
     result->st_nlink = 1;
     result->st_blksize = 4096;
@@ -126,7 +129,7 @@ static int describe_as(const char *name, int64_t size, int own, struct stat *res
         number = (number ^ (unsigned char)*c) * 16777619u;
     }
     result->st_dev = 1;
-    result->st_ino = number;
+    result->st_ino = own ? own->number : number | 0x80000000;
     return 0;
 }
 
@@ -134,7 +137,7 @@ static int describe(const char *path, struct stat *result) {
     struct own *own;
     char *name = plain(path);
     int64_t size = look(name, &own);
-    int done = size == NONE ? no_file(name) : describe_as(name, size, own || !strcmp(name, "/tmp"), result);
+    int done = size == NONE ? no_file(name) : describe_as(name, size, own, result);
     free(name);
     return done;
 }
@@ -178,7 +181,7 @@ int __syscall_fstat64(int file, intptr_t result) {
         return -EBADF;
     }
     int64_t size = found->folder ? FOLDER : found->own ? found->own->size : found->size;
-    return describe_as(place_of(found), size, found->own != NULL, (struct stat *)result);
+    return describe_as(place_of(found), size, found->own, (struct stat *)result);
 }
 
 int __syscall_newfstatat(int folder, intptr_t path, intptr_t result, int flags) {

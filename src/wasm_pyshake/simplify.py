@@ -41,6 +41,10 @@ TYPING_MODULES = ("typing", "typing_extensions")
 TYPING = ("NamedTuple", "TypedDict", "Generic", "Protocol", "cast")
 
 
+# What a type is written with, which does nothing when it is evaluated.
+PLAIN = (ast.Name, ast.Attribute, ast.Constant, ast.Subscript, ast.Tuple, ast.List, ast.BinOp, ast.BitOr, ast.expr_context)
+
+
 @dataclass(frozen=True)
 class Options:
     """What the program looks at, and must therefore stay."""
@@ -67,6 +71,8 @@ def place(items: list[ast.stmt], at: ast.stmt) -> list[ast.stmt]:
     return items
 
 
+# Built-in functions whose results are plain values.
+MAKERS = {"bool", "bytes", "complex", "float", "frozenset", "int", "str", "tuple"}
 # Annotations in a class that do not make an ordinary field.
 SPECIAL = {"ClassVar", "InitVar", "KW_ONLY"}
 
@@ -149,6 +155,7 @@ class Settled:
         self.bound: Counter[str] = Counter()
         self.shared: set[str] = set()  # names of the module itself, which all of its code sees
         self.nested: set[int] = set()  # classes and assignments inside functions
+        self.values: dict[str, ast.AST] = {}  # the last value, or the definition, of each name
         # Where the names come from: what an import gives, or None for anything else.
         self.origins: defaultdict[str, set[str | None]] = defaultdict(set)
         self._count(tree, False, False)
@@ -179,6 +186,11 @@ class Settled:
                 case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
                     names = [name]
             self.bound.update(names * (2 if again else 1))
+            match part:
+                case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                    self.values[name] = value
+                case ast.FunctionDef(name=name) | ast.ClassDef(name=name):
+                    self.values[name] = part
             if not inside or isinstance(part, ast.Global):
                 self.shared.update(names)
             elif isinstance(part, (ast.ClassDef, ast.Assign)):
@@ -196,6 +208,35 @@ class Settled:
         root, *rest = (node if isinstance(node, str) else ast.unparse(node)).split(".")
         found = {origin and ".".join([origin, *rest]) for origin in self.origins.get(root, ())}
         return bool(found) and found <= {f"{module}.{name}" for module in modules}
+
+    def is_plain(self, node: ast.expr) -> bool:
+        """Whether this is certainly not a descriptor, which gives another value when a class is asked for it."""
+        match node:
+            case ast.Constant():
+                return True
+            case ast.UnaryOp(operand=operand):
+                return self.is_plain(operand)
+            case ast.BinOp(left=left, right=right):
+                return self.is_plain(left) and self.is_plain(right)
+            case ast.Tuple(elts=elements):
+                return all(map(self.is_plain, elements))
+            case ast.Call(func=ast.Name(id=name), args=values, keywords=[]) if name in MAKERS:
+                return name not in self.bound and all(map(self.is_plain, values))
+            case ast.Name(id=name):
+                if name not in self.bound:
+                    return hasattr(builtins, name)
+                value = self.values.get(name)
+                if self.bound[name] != 1 or value is None:
+                    return False
+                if isinstance(value, (ast.FunctionDef, ast.ClassDef)):
+                    return not value.decorator_list
+                return self.is_plain(value)
+            case ast.Attribute(value=ast.Name(id=name)):
+                value = self.values.get(name)
+                if self.bound[name] != 1 or not isinstance(value, ast.ClassDef):
+                    return False
+                return any(self.means(base, kind, "enum") for base in value.bases for kind in ("Enum", "Flag", "IntEnum", "IntFlag", "StrEnum"))
+        return False
 
     def has_own(self, names: set[str], at: ast.stmt) -> bool:
         """Whether the code around a statement gives any of these built-in names to something else."""
@@ -284,7 +325,7 @@ class Simplify(ast.NodeTransformer):
             return place(parse_statements(f"{node.name} = dict"), node)[0]
         if not self.options.annotations:
             expand_dataclass(node, self.options, self.settled)
-            expand_named_tuple(node, self.bases(node), self.settled)
+            expand_named_tuple(node, self.bases(node), self.settled, self.options)
         self.generic_visit(node)
         if not self.options.annotations:
             drop_type_bases(node, self.bases(node))
@@ -295,7 +336,7 @@ class Simplify(ast.NodeTransformer):
 
     def visit_Assign(self, node):
         self.generic_visit(node)
-        return expand_namedtuple_call(node, self.settled) or node
+        return expand_namedtuple_call(node, self.settled, self.options) or node
 
     def visit_AnnAssign(self, node):
         self.generic_visit(node)
@@ -327,9 +368,15 @@ class Simplify(ast.NodeTransformer):
 
     def visit_Call(self, node):
         self.generic_visit(node)
-        if self.typing.get(ast.unparse(node.func)) == "cast" and len(node.args) == 2:
-            return node.args[1]
-        return node
+        if self.typing.get(ast.unparse(node.func)) != "cast" or len(node.args) != 2 or node.keywords:
+            return node
+        if any(isinstance(value, ast.Starred) for value in node.args):
+            return node
+        kind, value = node.args
+        if all(isinstance(part, PLAIN) for part in ast.walk(kind)):
+            return value
+        # Something in the type does something, so evaluate both in the same order.
+        return place([ast.Subscript(ast.Tuple([kind, value], ast.Load()), ast.Constant(1), ast.Load())], node)[0]
 
     def visit_Expr(self, node):
         self.generic_visit(node)
@@ -395,7 +442,9 @@ def expand_dataclass(node: ast.ClassDef, options: Options, settled: Settled) -> 
     methods = None
     arguments = call.args + call.keywords if isinstance(call, ast.Call) else []
     frozen = [ast.unparse(item) for item in arguments] == ["frozen=True"]
-    if fields is not None and not options.dataclass_fields and not node.bases and not node.keywords:
+    # Decorators below this one run first, and can change what it sees. And it makes a docstring.
+    alone = node.decorator_list[-1] is call and (not options.docstrings or ast.get_docstring(node, clean=False) is not None)
+    if fields is not None and alone and not options.dataclass_fields and not node.bases and not node.keywords:
         if not arguments or frozen:
             methods = dataclass_methods(node, fields, frozen, settled)
     if methods is None:
@@ -441,6 +490,8 @@ def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.
             factory = ast.unparse(value.keywords[0].value)
             assignments.append((name, f"({factory})() if {name} is super else {name}"))
         elif value is not None:
+            if not settled.is_plain(value):
+                return None
             parameters.append(f"{name}={name}")
             assignments.append((name, name))
         else:
@@ -497,7 +548,15 @@ def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.
     return [item for item in parse_statements(source) if getattr(item, "name", "") not in present]
 
 
-def named_tuple_methods(fields) -> list[ast.stmt]:
+def describes(node: ast.ClassDef, options: Options) -> str | None:
+    """The name for the docstring of a named tuple, if the program looks at those and it has no other."""
+    return node.name if options.docstrings and ast.get_docstring(node, clean=False) is None else None
+
+
+def named_tuple_methods(fields, described: str | None) -> list[ast.stmt]:
+    """Args:
+        described: the name for the docstrings that Python makes, if they are needed
+    """
     names = [field for field, _ in fields]
     parameters = "".join(
         f", {field}={field}" if value is not None else f", {field}" for field, value in fields
@@ -533,7 +592,10 @@ def __getnewargs__(self):
 from _collections import _tuplegetter
 """
     # Defaults become accessors only after everything has read them.
-    source += "".join(f"{field} = _tuplegetter({i}, None)\n" for i, field in enumerate(names))
+    text = "'Alias for field number {}'" if described else "None"
+    source += "".join(f"{field} = _tuplegetter({i}, {text.format(i)})\n" for i, field in enumerate(names))
+    if described:
+        source += f"__doc__ = {f'{described}({", ".join(names)})'!r}\n"
     return parse_statements(source)
 
 
@@ -544,7 +606,7 @@ def can_write_tuple(names: list[str], at: ast.stmt, settled: Settled) -> bool:
     return allowed and len(set(names)) == len(names) and not used & set(names) and not settled.has_own(used, at)
 
 
-def expand_named_tuple(node: ast.ClassDef, names: list[str], settled: Settled) -> None:
+def expand_named_tuple(node: ast.ClassDef, names: list[str], settled: Settled, options: Options) -> None:
     if "NamedTuple" not in names:
         return
     fields = class_fields(node, settled) if set(names) <= {"NamedTuple", "Generic"} else None
@@ -561,14 +623,14 @@ def expand_named_tuple(node: ast.ClassDef, names: list[str], settled: Settled) -
     present |= {part.id for part in own_nodes(own) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
     made = [
         item
-        for item in named_tuple_methods(fields)
+        for item in named_tuple_methods(fields, describes(node, options))
         if getattr(item, "name", "") not in present
     ]
     node.bases[names.index("NamedTuple")] = ast.Name("tuple", ast.Load())
     node.body = [*own, *place(made, node)]  # The methods have the defaults, so they come last.
 
 
-def expand_namedtuple_call(node: ast.Assign, settled: Settled) -> ast.ClassDef | None:
+def expand_namedtuple_call(node: ast.Assign, settled: Settled, options: Options) -> ast.ClassDef | None:
     call = node.value
     if not (
         isinstance(call, ast.Call)
@@ -587,7 +649,7 @@ def expand_namedtuple_call(node: ast.Assign, settled: Settled) -> ast.ClassDef |
     if title != node.targets[0].id or not can_write_tuple(names, node, settled):
         return None
     made = parse_statements(f"class {title}(tuple):\n    pass")[0]
-    made.body = named_tuple_methods([(name, None) for name in names])
+    made.body = named_tuple_methods([(name, None) for name in names], options.docstrings and title)
     return place([made], node)[0]
 
 

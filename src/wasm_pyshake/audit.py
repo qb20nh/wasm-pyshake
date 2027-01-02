@@ -53,6 +53,11 @@ def memory(wasm: bytes) -> bytes:
     return bytes(next((read_memory(body) for number, body in sections(wasm) if number == DATA), b""))
 
 
+def merged(one: bytes, other: bytes) -> bytes:
+    """The notes of two runs together. One that stopped early has fewer, or none."""
+    return bytes(map(max, *(notes.ljust(max(len(one), len(other)), b"\0") for notes in (one, other))))
+
+
 def _measure(folder: Path, name: str, app: str | None, inputs: list[dict], **what: bool | str) -> Measured:
     found = run(folder, (name, app), inputs, **what)
     (folder / name).unlink()

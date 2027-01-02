@@ -4,7 +4,7 @@ import pytest
 from shaking import assert_same, outcomes, shaken, stdlib
 
 from wasm_pyshake.shake import shake
-from wasm_pyshake.simplify import simplify
+from wasm_pyshake.simplify import Settled, simplify
 
 
 def text(result, module="app"):
@@ -1276,3 +1276,111 @@ def test_imports_that_only_unused_code_names_go_if_they_change_nothing():
         def run(x): return copy.copy(registry.NAMES)
     """, 1, plugin="import copyreg, registry\nregistry.OTHER.append(1)\nlocal = []\nlocal.append(2)\nclass A: pass\ncopyreg.pickle(A, repr)", registry="NAMES = []\nOTHER = []")
     assert "plugin" not in result.modules
+
+
+@pytest.mark.parametrize("call", [
+    "cast(infer(), x)", "cast((kind := int), x), kind", "cast(infer(), seen.copy())", "cast(*[int, x])", "cast(list[infer()], x)",
+    "cast(dict[str, 'int'] | None, x)", "cast('int', infer())",
+])
+def test_casts_evaluate_as_much_as_before(call):
+    result = assert_same(f"""
+        from typing import cast
+        seen = []
+        def infer(): seen.append(1); return int
+        def run(x): return {call}, seen
+    """, 1)
+    assert ("typing" in result.modules) == ("*" in call)
+
+
+@pytest.mark.parametrize("before, default, expands", [
+    ("", "Descriptor()", False), ("default = Descriptor()", "default", False), ("", "property(lambda self: 5)", False), ("import other", "other.thing", False),
+    ("", "1", True), ("", "-1.5", True), ("", "('a', None, 2 * 3)", True), ("LIMIT = 5", "LIMIT", True), ("", "frozenset()", True), ("", "int", True),
+    ("def made(): return 7", "made", True), ("", "[]", False),
+])
+def test_defaults_of_a_dataclass_that_can_be_descriptors(before, default, expands):
+    result = assert_same(f"""
+from dataclasses import dataclass
+class Descriptor:
+    def __get__(self, item, kind): return 42 if item is None else 43
+{before}
+def run(x):
+    return show(A().x), show(A(5).x)
+def show(value): return value.__name__ if callable(value) else str(value)
+try:
+    @dataclass
+    class A:
+        x: object = {default}
+except ValueError as error:
+    class A:
+        def __init__(self, x=None): self.x = "error"
+""", 1, other="class D:\n    def __get__(self, item, kind): return 42\nthing = D()")
+    assert ("@dataclass" not in text(result)) == expands
+
+
+def test_decorators_inside_a_dataclass_run_before_it():
+    assert_same("""
+        from dataclasses import dataclass
+        def adjust(cls):
+            cls.x = 2
+            return cls
+        @dataclass
+        @adjust
+        class A:
+            x: int = 1
+        @adjust
+        @dataclass
+        class B:
+            x: int = 1
+        def run(x): return A().x, B().x, A.x, B.x
+    """, 1)
+
+
+def test_written_out_classes_have_their_docstrings():
+    assert_same("""
+        from collections import namedtuple
+        from dataclasses import dataclass
+        from typing import NamedTuple
+        @dataclass
+        class A:
+            x: int
+        @dataclass
+        class B:
+            "About B"
+            x: int
+        class C(NamedTuple):
+            x: int
+            y: int = 2
+        class D(NamedTuple):
+            "About D"
+            x: int
+        E = namedtuple("E", "x y")
+        def run(x): return [item.__doc__ for item in (A, B, C, D, E, C.y, E.x)]
+    """, 1)
+
+
+@pytest.mark.parametrize("expression", [
+    "value + sum(value for value in range(3))", "value, [value for value in range(3)], {value for value in [1]}, {value: 1 for value in [2]}",
+    "sum(x for x in range(value) for value in [1])", "[[value for value in range(n)] for n in range(3)], value",
+    "[value for _ in range(2)]", "[(last := value) for value in range(3)], last", "(lambda: [value for value in [1]] + [value])()",
+])
+def test_comprehensions_have_their_own_names(expression):
+    assert_same(f"value = 10\nlast = 1\ndef run(x): return {expression}", 1)
+
+
+@pytest.mark.parametrize("classes", [
+    "class A:\n    def foo(self): return 'real'\n    def __getattr__(self, name): return lambda: 'fallback'",
+    "class B:\n    def __getattr__(self, name): return lambda: 'fallback'\nclass A(B):\n    def foo(self): return 'real'",
+    "class B:\n    def foo(self): return 'real'\nclass A(B):\n    def __getattr__(self, name): return lambda: 'fallback'",
+    "class C:\n    def foo(self): return 'real'\nclass B:\n    def __getattr__(self, name): return lambda: 'fallback'\nclass A(B, C): pass",
+    "from other import B\nclass A(B):\n    def foo(self): return 'real'",
+    "class A:\n    def foo(self): return 'real'\n    def __getattribute__(self, name):\n        try: return object.__getattribute__(self, name)\n        except AttributeError: return lambda: 'fallback'",
+])
+def test_methods_stay_if_something_else_would_answer_for_them(classes):
+    assert_same(f"{classes}\ndef run(x): return getattr(A(), x)()", "foo", "bar", other="class B:\n    def __getattr__(self, name): return lambda: 'fallback'")
+
+
+def test_members_of_an_enum_are_plain_defaults():
+    # Programs with enums keep their dataclasses anyway, as that module looks at the fields.
+    tree = ast.parse("import enum\nclass E(enum.Enum): A = 1\nclass D: A = make()\n")
+    plain = Settled(tree).is_plain
+    assert plain(ast.parse("E.A", mode="eval").body) and not plain(ast.parse("D.A", mode="eval").body)
