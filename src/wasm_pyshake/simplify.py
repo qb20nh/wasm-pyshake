@@ -26,8 +26,6 @@ SCOPES = (*FUNCTIONS, ast.Lambda)
 
 # Conditions with one possible outcome in a WebAssembly build.
 KNOWN_CONDITIONS = {
-    "TYPE_CHECKING": False,
-    "typing.TYPE_CHECKING": False,
     "__name__ == '__main__'": False,
     "'posix' in _names": True,
     "'nt' in _names": False,
@@ -52,7 +50,7 @@ class Options:
     docstrings: bool = False
     annotations: bool = False
     dataclass_fields: bool = False
-    protocols: bool = False
+    types: bool = False  # what typing makes of classes
 
 
 def parse_statements(source: str) -> list[ast.stmt]:
@@ -124,23 +122,25 @@ def drop_docstring(node) -> None:
         node.body = node.body[1:] or [ast.Pass()]
 
 
-def known_value(test: ast.expr) -> bool | None:
+def known_value(test: ast.expr, settled: Settled) -> bool | None:
     """The outcome of a condition, or None if it depends on the running program."""
     text = ast.unparse(test)
-    if text in KNOWN_CONDITIONS:
+    if text in KNOWN_CONDITIONS and all(part.id not in settled.bound or settled.is_usual(part.id) for part in ast.walk(test) if isinstance(part, ast.Name)):
         return KNOWN_CONDITIONS[text]
+    if isinstance(test, (ast.Name, ast.Attribute)) and settled.is_type_checking(test):
+        return False
     match test:
         case ast.Compare(left=left, ops=[op], comparators=[ast.Constant(str(other))]):
             value = KNOWN_NAMES.get(ast.unparse(left))
-            if value and isinstance(op, (ast.Eq, ast.NotEq)):
+            if value and settled.is_usual(ast.unparse(left).split(".")[0]) and isinstance(op, (ast.Eq, ast.NotEq)):
                 return (value == other) == isinstance(op, ast.Eq)
         case ast.UnaryOp(op=ast.Not(), operand=operand):
-            value = known_value(operand)
+            value = known_value(operand, settled)
             return None if value is None else not value
         case ast.BoolOp(op=op, values=values):
             decisive = isinstance(op, ast.Or)
             for value in values:
-                outcome = known_value(value)
+                outcome = known_value(value, settled)
                 # Python runs what is not known, even if a later part decides.
                 if outcome is None or outcome == decisive:
                     return outcome
@@ -201,6 +201,28 @@ class Settled:
                     self.origins[name].add(None)
             loops = isinstance(part, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))
             self._count(part, loops or (again and not isinstance(part, SCOPES)), inside or isinstance(part, SCOPES))
+
+    def is_usual(self, name: str) -> bool:
+        """Whether a name is what the standard library means by it."""
+        usual = {"sys": "sys", "os": "os", "_os": "os"}
+        if name == "_names":  # in os.py
+            return name in self.values and ast.unparse(self.values[name]) == "sys.builtin_module_names"
+        return self.origins.get(name) == {usual.get(name)}
+
+    def is_type_checking(self, node: ast.expr) -> bool:
+        """Whether this is the constant that only type checkers set, or one of the module itself."""
+        if self.means(node, "TYPE_CHECKING", *TYPING_MODULES):
+            return True
+        if not isinstance(node, ast.Name) or node.id != "TYPE_CHECKING":
+            return False
+        imports = {f"{module}.TYPE_CHECKING" for module in TYPING_MODULES}
+        value = self.values.get(node.id)
+        return (
+            self.origins.get(node.id, {""}) <= {None, *imports}
+            and self.bound[node.id] == 1 + len(self.origins[node.id] & imports)
+            and isinstance(value, ast.Constant)
+            and value.value is False
+        )
 
     def means(self, node: ast.expr | str, name: str, *modules: str) -> bool:
         """Whether this certainly is what a module has under that name."""
@@ -312,7 +334,7 @@ class Simplify(ast.NodeTransformer):
                 if isinstance(argument, ast.arg):
                     argument.annotation = None
         # Signatures written only for type checkers.
-        if any(self.settled.means(item, "overload", *TYPING_MODULES) for item in node.decorator_list):
+        if not self.options.types and any(self.settled.means(item, "overload", *TYPING_MODULES) for item in node.decorator_list):
             return None
         node.decorator_list = [
             item for item in node.decorator_list if not self.settled.means(item, "entry", "wasm_pyshake", "wasm_pyshake.entry")
@@ -322,11 +344,15 @@ class Simplify(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node):
-        if self.typed(node.name):
+        typed = self.typed(node.name)
+        for item in node.body if typed and self.options.types else []:
+            if isinstance(item, ast.AnnAssign):
+                item.needed = True
+        if typed and not self.options.types:
             kind = "{}.__class__" if "dict" in self.settled.bound else "dict"
             return place(parse_statements(f"{node.name} = {kind}"), node)[0]
         # ``isinstance`` looks at what such a protocol and its bases have.
-        checked = "Protocol" in self.bases(node) and (self.options.protocols or is_checked(node))
+        checked = "Protocol" in self.bases(node) and (self.options.types or is_checked(node))
         for item in node.body if checked else []:
             if isinstance(item, ast.AnnAssign):
                 item.needed = True
@@ -334,7 +360,7 @@ class Simplify(ast.NodeTransformer):
             expand_dataclass(node, self.options, self.settled)
             expand_named_tuple(node, self.bases(node), self.settled, self.options)
         self.generic_visit(node)
-        if not self.options.annotations and not checked:
+        if not self.options.annotations and not checked and not self.options.types:
             drop_type_bases(node, self.bases(node))
         if not self.options.docstrings:
             drop_docstring(node)
@@ -354,7 +380,7 @@ class Simplify(ast.NodeTransformer):
         return ast.copy_location(ast.Assign([node.target], node.value), node)
 
     def visit_If(self, node):
-        value = known_value(node.test)
+        value = known_value(node.test, self.settled)
         if value is None:
             self.generic_visit(node)
             return node
@@ -367,7 +393,7 @@ class Simplify(ast.NodeTransformer):
         return node
 
     def visit_IfExp(self, node):
-        value = known_value(node.test)
+        value = known_value(node.test, self.settled)
         if value is not None:
             return self.visit(node.body if value else node.orelse)
         self.generic_visit(node)
@@ -477,6 +503,9 @@ def dataclass_methods(node, fields, frozen: bool, settled: Settled) -> list[ast.
     # changes names with two underscores.
     if names & {"self", "super", "object", "set"} or any(name.startswith("__") for name in names):
         return None
+    given = [value is not None for _, value in fields]
+    if given != sorted(given):
+        return None  # Python refuses a field without a default after one that has it.
     if settled.has_own({"NotImplemented", "hash", "id", "object", "set", "super", "type"}, node):
         return None
     parameters, assignments = ["self"], []
@@ -672,6 +701,7 @@ class CompilePatterns(ast.NodeTransformer):
 
     def __init__(self):
         self.patterns: list[ast.stmt] = []
+        self.names: dict[tuple[type, str | bytes], str] = {}  # of the patterns so far
         self.taken: set[str] = set()  # all names in the module
 
     def _new_name(self, start: str) -> str:
@@ -697,8 +727,11 @@ class CompilePatterns(ast.NodeTransformer):
             code = compile_pattern(pattern)
         except re.PatternError:
             return node
-        name = self._new_name("_pattern")
-        self.patterns += parse_statements(f"{name} = {self.maker}({code})")
+        # Compiling the same again gives the same object.
+        name = self.names.get((type(pattern), pattern))
+        if not name:
+            name = self.names[type(pattern), pattern] = self._new_name("_pattern")
+            self.patterns += parse_statements(f"{name} = {self.maker}({code})")
         if method == "compile":
             return ast.copy_location(ast.Name(name, ast.Load()), node)
         attribute = ast.Attribute(ast.Name(name, ast.Load()), method, ast.Load())

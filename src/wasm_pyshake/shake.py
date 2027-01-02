@@ -27,6 +27,7 @@ from wasm_pyshake.simplify import (
     SCOPES,
     Options,
     TypedDictionaries,
+    last_name,
     own_nodes,
     parse_statements,
     place,
@@ -58,6 +59,11 @@ STAND_INS = "__stand_ins__"
 Function = tuple[str, str, int]
 # A line that ran: its module and number.
 Line = tuple[str, int]
+# What looks at the things that typing makes of classes and functions.
+TYPE_READERS = {
+    "TypedDict", "__args__", "__orig_bases__", "__origin__", "__parameters__", "clear_overloads", "get_args", "get_origin",
+    "get_original_bases", "get_overloads", "get_protocol_members", "is_protocol", "is_typeddict", "runtime_checkable",
+}  # fmt: skip
 ANNOTATION_READERS = {"get_type_hints", "get_annotations", "signature", "Signature"}
 
 
@@ -161,7 +167,7 @@ def shake(
             needed.docstrings or options.docstrings,
             needed.annotations or options.annotations,
             needed.dataclass_fields or options.dataclass_fields,
-            needed.protocols or options.protocols,
+            needed.types or options.types,
         )
         if options == shaker.modules.options:
             return shaker.outcome()
@@ -216,7 +222,7 @@ class Modules(dict[str, Module]):
 
     def _make(self, name: str) -> Module:
         tree = simplify(self.sources[name], self.options, partial(self.typed.has, name))
-        resolve_c_modules(tree, self.c_modules, self.sources)
+        resolve_c_modules(tree, self.c_modules, self.sources, is_standard(name))
         if not (self.ran is None and self.options.docstrings):
             settle_docstrings(tree, name, self.docs)
         if self.ran is not None and name != IMPORTLIB:
@@ -555,7 +561,7 @@ def index(module: Module, body: list[ast.stmt]) -> None:
 KNOWN_ERRORS = {"ModuleNotFoundError", "AttributeError", "OSError", "RuntimeError", "SyntaxError", "TypeError", "ValueError"}
 
 
-def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources) -> None:
+def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources, standard: bool = True) -> None:
     """Settle ``try: from _c_module import x`` / ``except ImportError``.
 
     The outcome is known, so only the C version or only the Python version stays.
@@ -630,7 +636,12 @@ def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]], sources)
     kept = []
     for item in reversed(tree.body):
         if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
-            if item.name in replaced and item.name not in used_since:
+            # Outside the standard library, making it can do something that others see.
+            quiet = standard or not (
+                item.decorator_list or getattr(item, "bases", None) or getattr(item, "keywords", None)
+                or any(may_have_effects(part) for part in run_by_definition(item))
+            )  # fmt: skip
+            if quiet and item.name in replaced and item.name not in used_since:
                 continue
         elif isinstance(item, ast.ImportFrom) and item.module in c_modules:
             for alias in item.names:
@@ -682,7 +693,8 @@ class Shaker:
         self.attributes: set[str] = set()
         # Methods waiting for someone to use their name.
         self.waiting: dict[str, list] = defaultdict(list)
-        self.whole_classes: set[int] = set()  # those whose methods all stay
+        self.harmless: set[int] = set()  # nodes that only call something, or are a part of a type
+        self.needed_members: dict[int, set[str]] = defaultdict(set)  # of classes, by their id
         # Modules that are passed around as values, so any name can be read from them.
         self.passed: set[str] = set()
         self.queue: list = []
@@ -718,11 +730,14 @@ class Shaker:
         reads_fields = "__dataclass_fields__" in self.reads or any(
             id(item) in self.live for name in FIELD_READERS for item in readers.get(name, [])
         )
+        # It asks for ``__replace__``, which dataclasses have.
+        copying = self.modules["copy"].scope if "copy" in self.live_modules else {}
+        reads_fields = reads_fields or any(id(item) in self.live for item in copying.get("replace", []))
         return Options(
             docstrings="__doc__" in self.reads,
             annotations=bool(self.reads & {"__annotations__", "__annotate__", *ANNOTATION_READERS}),
             dataclass_fields=reads_fields,
-            protocols="runtime_checkable" in self.reads,
+            types=bool(self.reads & TYPE_READERS),
         )
 
     def use_module(self, name: str) -> None:
@@ -811,7 +826,8 @@ class Shaker:
         keys: set[str | tuple[str, str]] = set()
         if isinstance(item, ast.ClassDef):
             keys |= self._registers_classes(item, module)
-        for decorator in item.decorator_list:
+        methods = [part for part in item.body if isinstance(part, FUNCTIONS)] if isinstance(item, ast.ClassDef) else []
+        for decorator in (mark for part in [item, *methods] for mark in part.decorator_list):
             keys |= self._registers_with(decorator.func if isinstance(decorator, ast.Call) else decorator, module)
         return keys
 
@@ -860,6 +876,8 @@ class Shaker:
         keys: set[str | tuple[str, str] | None] = set()
         seen = set() if seen is None else seen
         for node in own_nodes(code):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                keys |= self._changed_by_methods(node.id, module)
             if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
                 keys.add(self._object(node, module))
             if isinstance(node, ast.Call) and ast.unparse(node.func) in ("setattr", "delattr") and len(node.args) > 1:
@@ -884,6 +902,23 @@ class Shaker:
                         if isinstance(part, ast.Global):
                             keys |= {(found[0].name, name) for name in part.names}
         return keys - {None}
+
+    def _changed_by_methods(self, name: str, module: Module) -> set[str | tuple[str, str]]:
+        """What the methods of an object put something into, as operators can call any of them."""
+        keys: set[str | tuple[str, str]] = set()
+        found = self._definition(module, name)
+        for item in found[0].scope[found[1]] if found and not is_standard(found[0].name) else []:
+            value = getattr(item, "value", None)
+            made_by = value.func if isinstance(value, ast.Call) else None
+            kind = self._definition(found[0], made_by.id) if isinstance(made_by, ast.Name) else None
+            for definition in kind[0].scope[kind[1]] if kind else []:
+                if isinstance(definition, ast.ClassDef):
+                    for part, _ in self._line(definition, kind[0]):
+                        places = registries(part)
+                        if places:
+                            self.decorators |= {id(inner) for inner in ast.walk(part)}
+                            keys |= places
+        return keys
 
     def _object(self, node: ast.expr, module: Module) -> tuple[str, str] | None:
         """The module and the name of the object that an expression is, or is a part of."""
@@ -1033,17 +1068,26 @@ class Shaker:
             self.looks_for_classes = True
             for name in sorted(self.live_modules):
                 self._keep_classes(self.modules[name])
+        if isinstance(node, ast.Call):
+            self.harmless.add(id(node.func))
         match node:
             case ast.Attribute(attr=name, ctx=ast.Load()):
                 self.reads.add(name)
                 if name == "__dict__":
                     self.reflection.add((module.name, node.lineno, name))
-            case ast.Name(id=name) if name in ANNOTATION_READERS and name not in local:
+            case ast.Name(id=name, ctx=ast.Load()) if (name in ANNOTATION_READERS or name == "__doc__") and name not in local:
                 self.reads.add(name)
             case ast.ImportFrom(names=aliases):
-                self.reads |= {"runtime_checkable"} & {alias.name for alias in aliases}
+                self.reads |= TYPE_READERS & {alias.name for alias in aliases} - {"TypedDict"}
+            case ast.Subscript(slice=index):
+                self.harmless |= {id(part) for part in ast.walk(index)}
             case ast.Call(func=ast.Name(id=name)) if name in REFLECTION and name not in local:
                 self.reflection.add((module.name, node.lineno, f"{name}()"))
+        # Calling a typed dictionary makes an ordinary one. Anything else can tell what it is.
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) and id(node) not in self.harmless:
+            name = ast.unparse(node) if isinstance(node, ast.Name) or isinstance(node.value, ast.Name) else ""
+            if name and name.split(".")[0] not in local and self.modules.typed.has(module.name, name):
+                self.reads.add("TypedDict")
 
     def _visit(self, node: ast.AST, module: Module, local: dict[str, str | None]) -> None:
         """Follow the references in ``node``. ``local`` maps the names of the
@@ -1228,9 +1272,10 @@ class Shaker:
         for item in node.body:
             if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
                 replaces = node.bases and item.name in self.c_members
-                replaces = replaces or id(node) in self.whole_classes
+                replaces = replaces or item.name in self.needed_members[id(node)]
                 if isinstance(item, FUNCTIONS) and not is_standard(module.name):
                     replaces = replaces or any(map(may_have_effects, defaults_of(item)))
+                    replaces = replaces or bool(self._registers(item, module))
                 replaces = replaces or (self.looks_through and not is_standard(module.name))
                 if is_dunder(item.name) or item.name in self.attributes or replaces or local:
                     self._keep_inside(item, module, inner)
@@ -1245,7 +1290,30 @@ class Shaker:
                         self.use_attribute(part.id)
 
     def _keep_what_fallbacks_hide(self, node: ast.ClassDef, module: Module) -> None:
-        """Keep all methods of a class and its bases if ``__getattr__`` would answer for missing ones."""
+        """Keep methods of a class and its bases without which it would do something else.
+
+        That is all of them if ``__getattr__`` would answer for missing ones. And Python makes
+        no object of a class that lacks a method for an abstract one.
+        """
+        line = self._line(node, module)
+        methods = [part for item, _ in line for part in item.body if isinstance(part, FUNCTIONS)]
+        needed = {part.name for part in methods}
+        if not needed & {"__getattr__", "__getattribute__"}:
+            # Inside the standard library, those with the same name stay or go together.
+            own = not is_standard(module.name)
+            needed = {part.name for part in methods if own and any(last_name(mark).startswith("abstract") for mark in part.decorator_list)}
+        for item, _ in line:
+            if new := needed - self.needed_members[id(item)]:
+                self.needed_members[id(item)] |= new
+                # Those of a class that was there before this one are not kept yet.
+                for part in item.body:
+                    if getattr(part, "name", None) in new:
+                        for other in list(self.waiting.get(part.name, ())):
+                            if other[0] is part:
+                                self._keep_inside(*other)
+
+    def _line(self, node: ast.ClassDef, module: Module) -> list[tuple[ast.ClassDef, Module]]:
+        """A class and all its bases that are known, with their modules."""
         line: dict[int, tuple[ast.ClassDef, Module]] = {}
         waiting = [(node, module)]
         while waiting:
@@ -1260,17 +1328,7 @@ class Shaker:
                 found = owner and name and self._definition(owner, name)
                 if found:
                     waiting += [(part, found[0]) for part in found[0].scope[found[1]] if isinstance(part, ast.ClassDef)]
-        members = {part.name for item, _ in line.values() for part in item.body if isinstance(part, FUNCTIONS)}
-        if not members & {"__getattr__", "__getattribute__"}:
-            return
-        for item, _ in line.values():
-            if id(item) not in self.whole_classes:
-                self.whole_classes.add(id(item))
-                # Those of a class that was there before this one are not kept yet.
-                for part in item.body:
-                    for other in list(self.waiting.get(getattr(part, "name", None), ())):
-                        if other[0] is part:
-                            self._keep_inside(*other)
+        return list(line.values())
 
     def _keep_inside(self, item: ast.stmt, module: Module, local) -> None:
         """Keep a member of a class, which can use the names around the class."""

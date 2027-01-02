@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Set
 from functools import cached_property, partial
 from itertools import islice
 from pathlib import Path
@@ -72,6 +72,8 @@ class SmallBuild:
         # Names that the program puts together, and names that nothing has.
         self.names: set[str] = set()
         self.absent: set[str] = set()
+        # The names that were gone when all inputs ran.
+        self.settled: Set[str] = frozenset()
         # The first input that ran each block.
         self.first: list[int] = []
         self.shaken: Shaken = whole.shaken
@@ -235,6 +237,24 @@ class SmallBuild:
         self.files |= found.files
         return dict(zip(numbers, found.outcomes, strict=True))
 
+    def _settle(self) -> None:
+        """Let all inputs run once more if names have gone since they did.
+
+        What later inputs need can bring in another module, without some of its names. And an
+        input from before that can ask for one of those.
+        """
+        for _ in range(ATTEMPTS):
+            if self.shaken.removed <= self.settled:
+                return
+            removed = self.shaken.removed
+            outcomes = self._mark(list(range(len(self.inputs))))
+            stopped = [i for i, outcome in outcomes.items() if outcome.missing]
+            if not stopped:
+                self.settled = removed
+                return
+            self._learn_from(stopped)
+        raise SystemExit("The program needs other names every time it runs")
+
     def write(self, insurance: int = 10, mode: str = "safe") -> None:
         """Write runtime.wasm and app.bin, and full.wasm and full.bin in safe mode.
 
@@ -242,6 +262,7 @@ class SmallBuild:
             insurance: how much code that did not run to keep, if this is not an exact build
             mode: ``safe`` or ``strip``
         """
+        self._settle()
         early = bytes(call < len(self.inputs) / 2 for call in self.first)
         ran = bytes(call != NEVER for call in self.first)
         folder = self.folder

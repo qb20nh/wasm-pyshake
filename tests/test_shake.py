@@ -1128,7 +1128,7 @@ def test_typed_dictionaries_are_found_through_other_modules():
         class A(k.Far, total=False): a: int
         class B(Near): b: int
         class C(Star, k.Far): c: int
-        def run(x): return A(a=x), B(b=x), C(c=x), [type(item()).__name__ for item in (A, B, C, Near)]
+        def run(x): return A(a=x), B(b=x), C(c=x), [type(item).__name__ for item in (A(), B(), C(), Near())]
     """, 1, **{
         "pack": "from .kinds import Far as Near\nfrom . import more\nfrom .more import *\n",
         "pack.more": "from .kinds import Far\nclass Star(Far, total=False): s: int\n",
