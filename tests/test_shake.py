@@ -1417,3 +1417,14 @@ def test_defaults_run_although_nobody_calls_the_function(define):
     line = source.splitlines().index("def run(x): return len(callbacks), state") + 1
     result = shake([("app", "run")], sources | {"app": source}, packages, host_c_modules(), ran={("app", "run", line)})
     assert outcomes({"app": ast.unparse(result.modules["app"])}, [1]) == outcomes({"app": source}, [1])
+
+
+@pytest.mark.parametrize("source", [
+    "def run(dict):\n    class Row(TypedDict): value: int\n    return str(Row(value=1))",
+    "def dict(**values): return 'mine'\nclass Row(TypedDict): value: int\ndef run(x): return Row(value=x), dict()",
+    "class Row(TypedDict): value: int\ndef run(x): return Row(value=x)",
+    "def classmethod(f): return 'mine'\nclass Box(Generic[T]): item = 1\ndef run(x): return Box[int]().item, classmethod(1)",
+    "class Box(Generic[T]):\n    classmethod = 5\n    item = 1\ndef run(x): return Box[int]().item, Box.classmethod",
+])
+def test_written_out_types_use_the_real_builtins(source):
+    assert_same(f"from typing import Generic, TypedDict, TypeVar\nT = TypeVar('T')\n{source}", 1)

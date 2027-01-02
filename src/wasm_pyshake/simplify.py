@@ -323,7 +323,8 @@ class Simplify(ast.NodeTransformer):
 
     def visit_ClassDef(self, node):
         if self.typed(node.name):
-            return place(parse_statements(f"{node.name} = dict"), node)[0]
+            kind = "{}.__class__" if "dict" in self.settled.bound else "dict"
+            return place(parse_statements(f"{node.name} = {kind}"), node)[0]
         # ``isinstance`` looks at what such a protocol and its bases have.
         checked = "Protocol" in self.bases(node) and (self.options.protocols or is_checked(node))
         for item in node.body if checked else []:
@@ -408,7 +409,7 @@ def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
     if len(kept) < len(node.bases):
         node.bases = kept
         if subscripted:  # ``Box[int]()`` must still work.
-            method = "__class_getitem__ = classmethod(lambda cls, item: cls)"
+            method = "def __class_getitem__(cls, item): return cls"  # Python makes this a class method.
             node.body += place(parse_statements(method), node)
 
 
