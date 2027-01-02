@@ -38,7 +38,7 @@ const NO_SERVICES = {
 export async function combine(sessions) {
   const parts = [NO_SERVICES, ...(await Promise.all(sessions)).filter(Boolean)];
   return {
-    begin: (getMemory) => parts.forEach((part) => part.begin(getMemory)),
+    begin: (...values) => parts.forEach((part) => part.begin(...values)),
     imports: Object.assign({}, ...parts.map((part) => part.imports)),
   };
 }
@@ -144,7 +144,7 @@ export async function startInstance(createModule, wasm, app, record = false, sta
   // Ask now, so that this function counts as one that every build needs.
   const missing = module._missing_name();
   if (record) module._record_functions();
-  session.begin(() => module.HEAPU8.buffer);
+  session.begin(() => module.HEAPU8.buffer, "start");
   // Python reads its code from here for as long as it runs. A frozen build already has it running.
   if (!started && guard(() => module._start_python(place(app))) === ERROR) {
     const error = lines.length ? new Error(lines.join("\n")) : failure();

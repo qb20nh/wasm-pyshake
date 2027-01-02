@@ -114,12 +114,14 @@ async function encode(encoder, { width, height, frames, end, loop, background, s
  * @param supported whether it can do that here
  */
 export function webpSession(encoder, supported = true) {
-  const files = [];
-  let count, job, memory;
+  // The start of the program and its call run again each on their own.
+  const phases = { start: [], call: [] };
+  let files, count, job, memory;
   return {
     /** The program starts, or starts again. */
-    begin(getMemory) {
+    begin(getMemory, phase = "call") {
       memory = getMemory;
+      files = phases[phase];
       count = 0;
     },
     imports: {
@@ -136,7 +138,8 @@ export function webpSession(encoder, supported = true) {
       webp_finish(end, loop, background, still) {
         if (!job.file) {
           const settings = { ...job, end, loop, background: background >>> 0, still };
-          throw new Waiting(encode(encoder, settings).then((file) => files.push(file)));
+          const own = files;
+          throw new Waiting(encode(encoder, settings).then((file) => own.push(file)));
         }
         return job.file.length;
       },

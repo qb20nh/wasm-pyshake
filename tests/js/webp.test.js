@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Waiting } from "../../src/wasm_pyshake/runtime/instance.js";
+import { createPython } from "../../src/wasm_pyshake/runtime/python.js";
 import { animate, changes, webpSession } from "../../src/wasm_pyshake/runtime/webp.js";
 
 const text = (value) => new TextEncoder().encode(value);
@@ -96,4 +97,31 @@ test("a frame that becomes see-through is stored as it is", () => {
   const before = new Uint32Array([0xff000001, 0xff000002]), after = new Uint32Array([0xff000001, 0x80000002]);
   const found = changes(new Uint8ClampedArray(after.buffer), new Uint8ClampedArray(before.buffer), 2, 1);
   assert.deepEqual([found.x, found.width, found.blend, ...new Uint32Array(found.pixels.buffer)], [0, 2, false, ...after]);
+});
+
+test("images from the start of the program are not those of a call", async () => {
+  const session = webpSession({ encode: async (pictures) => pictures.map((p) => still(p.pixels[0])) });
+  // A frozen stand-in for the interpreter, which saves one image at the start, and one in the call.
+  const memory = new Uint8Array(1 << 16);
+  const empty = new WebAssembly.Module(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0));
+  const createModule = async ({ instantiateWasm, services }) => {
+    await new Promise((done) => instantiateWasm({}, done));
+    const save = (colour) => {
+      services.webp_start(1, 1);
+      memory.fill(colour, 0, 4);
+      services.webp_frame(0, 0, 100);
+      const size = services.webp_finish(0, 0, 0, 1);
+      if (size < 0) throw new WebAssembly.RuntimeError("unreachable");
+      services.webp_take(2000);
+      return size;
+    };
+    let size;
+    return {
+      HEAPU8: memory, _malloc: () => 1000, _missing_name: () => 500, _heap_end: () => 4000,
+      _start_python: () => (save(11), 0), _call: () => ((size = save(22)), 1),
+      _result_data: () => 2000, _result_size: () => size,
+    };
+  };
+  const python = createPython({ createModule, small: async () => ({ wasm: empty, app: new Uint8Array(1) }), session: async () => session });
+  for (let i = 0; i < 2; i++) assert.deepEqual((await python.callRaw(new Uint8Array(1))).bytes, still(22));
 });

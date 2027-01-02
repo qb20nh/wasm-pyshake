@@ -81,7 +81,7 @@ def nothing():
         lambda: os.path.exists(path), lambda: os.access(path, os.R_OK), lambda: pathlib.Path(path).is_dir(), lambda: open(path),
         lambda: open(path, "w"), lambda: os.stat(path), lambda: os.mkdir(path), lambda: os.listdir("/data"), lambda: os.unlink(path),
         lambda: os.rename(path, path), lambda: os.path.realpath(path), lambda: os.getcwd(), lambda: os.fstat(5), lambda: os.isatty(5),
-        lambda: sys.stdout,
+        lambda: sys.stdout, lambda: open("/a", "w"), lambda: os.mkdir("/a"),
     ]))
 def own():
     found = []
@@ -166,8 +166,8 @@ def run(x): return repr([nothing(), own()])
     for found in outcomes:
         assert found.error is None
         nothing, own = eval(found.result)
-        assert nothing == ["False", "False", "False", missing, "OSError", missing, "OSError", missing, missing, missing,
-                           "'/data/a'", "'/'", "OSError", "False", "None"]  # fmt: skip
+        assert nothing == ["False", "False", "False", missing, missing, missing, missing, missing, missing, missing,
+                           "'/data/a'", "'/'", "OSError", "False", "None", "OSError", "OSError"]  # fmt: skip
         assert own == [b"one\nTWO\nthree", ["in"], 13, False, "OSError", "one\nTWO\nthree", "FileExistsError", False,
                        bytes([998 % 256, 999 % 256]), ["OSError"] * 5, bytes([998 % 256, 999 % 256, 0, 0]),
                        [b"a", b"b", 2, b"a", b"f", 20],

@@ -9,36 +9,20 @@
 #define NO_FILE(name, ...) int __syscall_##name(__VA_ARGS__) { return -ENOENT; }
 #define NOT_OPEN(name, ...) int __syscall_##name(__VA_ARGS__) { return -EBADF; }
 
-NO_FILE(chdir, intptr_t path)
-NO_FILE(fchmodat2, int folder, intptr_t path, int mode, int flags)
 NO_FILE(fchownat, int folder, intptr_t path, int owner, int group, int flags)
-NO_FILE(readlinkat, int folder, intptr_t path, intptr_t result, size_t size)
-NO_FILE(statfs64, intptr_t path, size_t size, intptr_t result)
-NO_FILE(symlinkat, intptr_t target, int folder, intptr_t path)
-NO_FILE(utimensat, int folder, intptr_t path, intptr_t times, int flags)
 
-NOT_OPEN(dup3, int file, int other, int flags)
 NOT_OPEN(fadvise64, int file, off_t start, off_t size, int advice)
-NOT_OPEN(fchdir, int file)
 NOT_OPEN(fchown32, int file, int owner, int group)
-NOT_OPEN(fstatfs64, int file, size_t size, intptr_t result)
 NOT_OPEN(ioctl, int file, int command, ...)
 
+int __syscall_statfs64(intptr_t path, size_t size, intptr_t result) { return -ENOSYS; }
+int __syscall_fstatfs64(int file, size_t size, intptr_t result) { return -ENOSYS; }
 int __syscall_pipe(intptr_t files) { return -ENOSYS; }
 int __syscall_poll(intptr_t files, int count, int timeout) { return -ENOSYS; }
 
 int isatty(int file) {
     errno = EBADF;
     return 0;
-}
-
-int __syscall_getcwd(intptr_t result, size_t size) {
-    if (size < 2) {
-        return -ERANGE;
-    }
-    ((char *)result)[0] = '/';
-    ((char *)result)[1] = 0;
-    return 2;
 }
 
 /* Results may only depend on arguments, but which code runs can depend on the time
@@ -56,6 +40,7 @@ int __syscall_getcwd(intptr_t result, size_t size) {
 static uint64_t passed;
 
 static uint64_t look(void) { return passed += STEP; }
+uint64_t pyshake_time(void) { return START + passed; } /* for files.c */
 
 double emscripten_date_now(void) { return floor((START + look()) / 1e6); }
 double emscripten_get_now(void) { return look() / 1e6; }
