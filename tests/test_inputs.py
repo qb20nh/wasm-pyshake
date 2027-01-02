@@ -105,3 +105,9 @@ def test_each_character_can_also_start_a_text():
     sampler = Sampler(Entry("app", "run", None, {"texts": st.lists(st.text(st.characters(max_codepoint=0x1FF), max_size=9), max_size=3)}))
     first = {text[0] for value in sampler.sweeping(each=True) for text in value["texts"] if text}
     assert first >= {chr(n) for n in range(0x200)}
+
+
+def test_every_seed_gives_other_inputs():
+    # Python ignores the sign of a seed. Inputs to learn from were once those to check with.
+    found = {seed: str(list(islice(sampler(x=st.integers()).independent(seed), 20))) for seed in (-2, -1, 0, 1, 2)}
+    assert len(set(found.values())) == len(found)

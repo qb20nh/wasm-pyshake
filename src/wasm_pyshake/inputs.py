@@ -115,7 +115,7 @@ class Sampler:
 
     def independent(self, seed: int) -> Iterator[dict]:
         """Inputs that do not depend on each other, so that they can be counted."""
-        source = random.Random(seed)
+        source = random.Random(f"{seed}")  # A number would lose its sign.
         while True:
             if (value := self.from_bytes(source.randbytes(ENTROPY))) is not None:
                 yield value

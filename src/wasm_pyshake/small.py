@@ -340,24 +340,33 @@ class SmallBuild:
         example, and an input with another one would need the full build. The calls are fast
         now, so this tries many, and keeps those that read something new.
 
+        To see what a call reads takes long. A file with the data that is known so far stops
+        at the first thing that it does not have, so only the calls that stop are looked at.
+
         Returns:
             a note for each byte of data, for all inputs
         """
         self.fed = []
-        (self.folder / "used").write_bytes(used + stores)
-        end, count = time.monotonic() + self.feed_seconds, 16
+        notes_file = self.folder / "used"
+        notes_file.write_bytes(used + stores)
+        end, count = time.monotonic() + self.feed_seconds, 64
         while self.feed and time.monotonic() < end:
+            self._guard("guard", "stripped.wasm", "runtime.wasm", notes_file)
             batch = list(islice(self.feed, count))
             begin = time.monotonic()
-            more, also, found = notes(self.folder, "stripped.wasm", None, batch, seen=str(self.folder / "used"), end=len(used))
+            tried = run(self.folder, ("runtime.wasm", None), batch).outcomes
+            # A batch should have work for some seconds, as each needs a new file.
+            count = max(64, min(4000, int(count * 8 / (time.monotonic() - begin))))
+            stopped = [kwargs for kwargs, outcome in zip(batch, tried, strict=True) if outcome.missing]
+            if not stopped:
+                continue
+            more, also, found = notes(self.folder, "stripped.wasm", None, stopped, seen=str(notes_file), end=len(used))
             used, stores = bytes(map(max, used, more)), bytes(map(max, stores, also))
-            (self.folder / "used").write_bytes(used + stores)
-            useful = [(i, o) for i, o in zip(batch, found.outcomes, strict=True) if o.data and not o.missing and o.memory < self.most * 2]
-            self.fed += [i for i, o in zip(batch, found.outcomes, strict=True) if o.data or o.missing]
+            notes_file.write_bytes(used + stores)
+            self.fed += stopped
+            useful = [(i, o) for i, o in zip(stopped, found.outcomes, strict=True) if o.data and not o.missing and o.memory < self.most * 2]
             self.inputs += [i for i, _ in useful]
             self.outcomes += [o for _, o in useful]
-            # Starting takes a while, so a batch should have work for some seconds.
-            count = max(16, min(4000, int(count * 8 / (time.monotonic() - begin))))
         return used
 
     def _guard(self, mode: str, source: str, target: str, *rest: Path | int) -> None:
