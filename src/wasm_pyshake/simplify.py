@@ -156,6 +156,7 @@ class Settled:
         self.bound: Counter[str] = Counter()
         self.shared: set[str] = set()  # names of the module itself, which all of its code sees
         self.nested: set[int] = set()  # classes and assignments inside functions
+        self.top = {id(item) for item in tree.body}  # statements that are in nothing else
         self.values: dict[str, ast.AST] = {}  # the last value, or the definition, of each name
         # Where the names come from: what an import gives, or None for anything else.
         self.origins: defaultdict[str, set[str | None]] = defaultdict(set)
@@ -361,7 +362,7 @@ class Simplify(ast.NodeTransformer):
             expand_named_tuple(node, self.bases(node), self.settled, self.options)
         self.generic_visit(node)
         if not self.options.annotations and not checked and not self.options.types:
-            drop_type_bases(node, self.bases(node))
+            drop_type_bases(node, self.bases(node), self.settled)
         if not self.options.docstrings:
             drop_docstring(node)
         node.body = node.body or [ast.Pass()]
@@ -375,9 +376,11 @@ class Simplify(ast.NodeTransformer):
         self.generic_visit(node)
         if self.options.annotations or getattr(node, "needed", False):
             return node
-        if node.value is None:
-            return None
-        return ast.copy_location(ast.Assign([node.target], node.value), node)
+        if node.value is not None:
+            return ast.copy_location(ast.Assign([node.target], node.value), node)
+        # Python still evaluates what the target is a part of.
+        parts = [getattr(node.target, "value", None), *places_in(getattr(node.target, "slice", None))]
+        return place([ast.Expr(part) for part in parts if part and not isinstance(part, (ast.Name, ast.Constant))], node)
 
     def visit_If(self, node):
         value = known_value(node.test, self.settled)
@@ -418,24 +421,38 @@ class Simplify(ast.NodeTransformer):
         return node
 
 
+def places_in(index: ast.expr | None) -> list[ast.expr | None]:
+    """What Python evaluates for ``x[index]``."""
+    if isinstance(index, ast.Tuple):
+        return [part for item in index.elts for part in places_in(item)]
+    return [index.lower, index.upper, index.step] if isinstance(index, ast.Slice) else [index]
+
+
 def is_checked(node: ast.ClassDef) -> bool:
     return any(last_name(item) == "runtime_checkable" for item in node.decorator_list)
 
 
-def drop_type_bases(node: ast.ClassDef, names: list[str]) -> None:
+def drop_type_bases(node: ast.ClassDef, names: list[str], settled: Settled) -> None:
     """Remove ``Generic`` and ``Protocol``, which only mean something to type checkers."""
     if node.name == "Protocol":
         return  # In ``typing`` itself, which looks for this base.
-    kept, subscripted = [], False
+    kept, subscripted, others = [], False, False
     for base, name in zip(node.bases, names, strict=True):
         if name in ("Generic", "Protocol"):
             subscripted |= isinstance(base, ast.Subscript)
+            others |= bool(kept)  # Python asks these first.
         else:
             kept.append(base)
+    if others and settled.has_own({"getattr", "super"}, node):
+        return
     if len(kept) < len(node.bases):
         node.bases = kept
-        if subscripted:  # ``Box[int]()`` must still work.
-            method = "def __class_getitem__(cls, item): return cls"  # Python makes this a class method.
+        own = {part.name for part in own_nodes(node.body) if isinstance(part, FUNCTIONS)}
+        own |= {part.id for part in own_nodes(node.body) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
+        if subscripted and "__class_getitem__" not in own:  # ``Box[int]()`` must still work.
+            inherited = "getattr(super(), '__class_getitem__', lambda item: cls)(item)"
+            # Python makes this a class method.
+            method = f"def __class_getitem__(cls, item): return {inherited if others else 'cls'}"
             node.body += place(parse_statements(method), node)
 
 
@@ -685,6 +702,8 @@ def expand_namedtuple_call(node: ast.Assign, settled: Settled, options: Options)
         return None
     made = parse_statements(f"class {title}(tuple):\n    pass")[0]
     made.body = named_tuple_methods([(name, None) for name in names], options.docstrings and title)
+    if id(node) not in settled.top:  # A class would have the name of what it is in too.
+        made.body += parse_statements(f"__qualname__ = {title!r}")
     return place([made], node)[0]
 
 

@@ -1,6 +1,8 @@
 import ast
 import decimal
 import marshal
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ from shaking import shaken
 
 from wasm_pyshake.bundle import bloom, bloom_has, host_c_modules, pack, read_files, read_sources, unpack
 from wasm_pyshake.shake import resolve_c_modules
-from wasm_pyshake.whole import package_folder
+from wasm_pyshake.whole import pack_all, package_folder
 
 
 def test_bloom_has_every_removed_name():
@@ -159,3 +161,20 @@ def test_packages_can_be_named_with_dots(tmp_path, monkeypatch, name, modules):
     assert sources.keys() >= modules and "space.other" not in sources
     assert sources.get("pack", "x = 1") == "x = 1"
     assert ("/lib/pack/sub/data.txt" in read_files([folder])) == name.startswith("pack")
+
+
+@pytest.mark.parametrize("imports", [
+    "from wasm_pyshake import entry", "from wasm_pyshake.entry import entry", "import wasm_pyshake\nentry = wasm_pyshake.entry",
+    "from wasm_pyshake import entry\nfrom hypothesis.extra.numpy import arrays\narrays(int, 3)",
+    "from wasm_pyshake import entry\nfrom hypothesis.extra import pytz as p\np.timezones()",
+    "from wasm_pyshake import entry\nimport hypothesis.extra.dateutil\nhypothesis.extra.dateutil.timezones()",
+])  # fmt: skip
+def test_the_full_bundle_can_import_what_describes_the_inputs(imports, tmp_path):
+    source = f"{imports}\nfrom hypothesis import strategies as st\n@entry(x=st.integers())\ndef run(x): return x + 1\n"
+    for name, package, code in unpack(pack_all(("app", "run"), {"app": source}, set())):
+        path = tmp_path / (name.replace(".", "/") + ("/__init__.py" if package else ".py"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"import marshal\nexec(marshal.loads({code!r}))")
+    command = [sys.executable, "-S", "-c", "import app; print(app.run(1))"]
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert done.stdout == "2\n", done.stderr

@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,11 +28,24 @@ def __getattr__(name):
     if name.startswith("__"): raise AttributeError(name)
     return anything
 """
-STAND_INS = {
-    "hypothesis": ANYTHING,
-    "hypothesis.strategies": ANYTHING,
-    "wasm_pyshake": "def entry(**strategies): return lambda function: function",
+OWN_STAND_INS = {
+    "wasm_pyshake": "from wasm_pyshake.entry import entry",
+    "wasm_pyshake.entry": "def entry(**strategies): return lambda function: function",
 }
+
+
+def stand_ins(trees: Iterable[ast.Module]) -> dict[str, str]:
+    """Code for all modules of Hypothesis that a program can import, and for this package."""
+    names = {"hypothesis", "hypothesis.strategies"}
+    for tree in trees:
+        for node in ast.walk(tree):
+            match node:
+                case ast.Import(names=aliases):
+                    names.update(alias.name for alias in aliases)
+                case ast.ImportFrom(module=str(name), level=0, names=aliases):
+                    names.update([name, *(f"{name}.{alias.name}" for alias in aliases if name == "hypothesis.extra")])
+    parts = [name.split(".") for name in names if name.split(".")[0] == "hypothesis"]
+    return dict.fromkeys(sorted(".".join(part[: i + 1]) for part in parts for i in range(len(part))), ANYTHING) | OWN_STAND_INS
 
 
 def package_folder(name: str) -> tuple[Path, str]:
@@ -111,9 +125,10 @@ def build_whole(
 
 def pack_all(entry: tuple[str, str], sources: dict[str, str], packages: set[str]) -> bytes:
     trees = {}
-    for name, text in (sources | STAND_INS).items():
+    for name, text in sources.items():
         try:
             trees[name] = ast.parse(text)
         except SyntaxError:
             print(f"Leaving out {name}, which is not valid Python", file=sys.stderr)
-    return pack(entry, trees, packages | {"hypothesis"})
+    others = stand_ins(trees.values())
+    return pack(entry, trees | {name: ast.parse(text) for name, text in others.items()}, packages | others.keys())

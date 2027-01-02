@@ -1428,3 +1428,48 @@ def test_defaults_run_although_nobody_calls_the_function(define):
 ])
 def test_written_out_types_use_the_real_builtins(source):
     assert_same(f"from typing import Generic, TypedDict, TypeVar\nT = TypeVar('T')\n{source}", 1)
+
+
+@pytest.mark.parametrize("source", [
+    "class Box(Generic[T]):\n    def __class_getitem__(cls, key): return f'custom:{key.__name__}'\ndef run(x): return str(Box[int])",
+    "class Box(Generic[T]):\n    __class_getitem__ = classmethod(lambda cls, key: ('made', key))\ndef run(x): return Box[1]",
+    "class Base:\n    def __class_getitem__(cls, key): return cls.__name__, key\nclass Box(Base, Generic[T]): item = 1\ndef run(x): return Box[1]",
+    "class Base: kept = 1\nclass Box(Base, Generic[T]): item = 1\ndef run(x): return Box[int]().item, Box[int]().kept",
+    "class Box(dict, Generic[T]): item = 1\ndef run(x): return Box[int]().item, Box[int](a=x)",
+    "class Base(Generic[T]): kept = 1\nclass Box(Base[T], Generic[T]): item = 1\ndef run(x): return Box[int]().item, type(Box[int]()).__name__",
+])  # fmt: skip
+def test_generic_classes_keep_their_own_subscription(source):
+    assert_same(f"from typing import Generic, TypeVar\nT = TypeVar('T')\n{source}", 1)
+
+
+@pytest.mark.parametrize("source", [
+    "def make():\n    Row = namedtuple('Row', 'value')\n    return Row\nRow = make()\ndef run(x): return pickle.loads(pickle.dumps(Row(x)))",
+    "class A:\n    Row = namedtuple('Row', 'value')\ndef run(x): return A.Row.__qualname__, A.Row.__name__, A.Row(x)",
+    "def make():\n    class Row(NamedTuple): value: int\n    return Row\nRow = make()\ndef run(x): return Row.__qualname__, Row(x)",
+])  # fmt: skip
+def test_named_tuples_keep_their_full_name(source):
+    assert_same(f"import pickle\nfrom collections import namedtuple\nfrom typing import NamedTuple\n{source}", 1)
+
+
+@pytest.mark.parametrize("line", [
+    "touch(1).value: int", "touch(1)[touch(2)]: int", "touch(1)[touch(2):touch(3), touch(4)]: touch(5)",
+    "touch(1).value: touch(2) = touch(3)", "state.value: int", "touch(1).__class__[touch(2)]: int", "(other): touch(1)",
+])  # fmt: skip
+def test_annotations_without_a_value_keep_what_the_target_does(line):
+    source = f"""
+class Any:
+    def __setattr__(self, name, value): state.append(name)
+state = []
+def touch(x):
+    state.append(x)
+    return Any()
+{line}
+class Own:
+    {line}
+def inside():
+    {line}
+def run(x):
+    inside()
+    return [str(item) for item in state]
+"""
+    assert_same(source, 1)
