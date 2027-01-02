@@ -273,8 +273,14 @@ class SmallBuild:
         It has the memory of the program after it started, so nothing in it is for that.
         """
         folder = self.folder
-        self._freeze()
-        if self.warm and self.run_from("started.wasm") != self.outcomes:
+        try:
+            self._freeze()
+            same = self.run_from("started.wasm") == self.outcomes
+        except SystemExit:
+            if not self.warm:
+                raise
+            same = False  # A later call needed something that no first one does.
+        if self.warm and not same:
             # It remembers something from call to call. So let each one be the first.
             self.warm = 0
             self._freeze()

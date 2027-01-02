@@ -386,6 +386,9 @@ def test_import_star_does_not_skip_what_replaces_something_else(toolchain, tmp_p
 @pytest.mark.parametrize("source, warm", [
     ("seen = []\ndef run(x):\n    seen.append(x)\n    return str(len(seen))\n", False),
     ("import functools, re\n@functools.cache\ndef slow(x): return re.sub('b+', 'c', 'abba' * x)\ndef run(x): return slow(x)\n", True),
+    # Each call asks for another name, and later ones are for something that was left out.
+    ("import sys\nclass later_4: pass\ncount = 0\ndef run(x):\n    global count\n    count += 1\n"
+     "    return str(getattr(sys.modules[__name__], f'later_{count}', count))\n", False),
 ])  # fmt: skip
 def test_an_exact_build_warms_up_unless_the_program_remembers_its_calls(toolchain, tmp_path_factory, source, warm):
     folder = tmp_path_factory.mktemp("warm")
