@@ -1,0 +1,51 @@
+[project]
+name = "wasm-pyshake"
+version = "0.1.0"
+description = "Build a small WebAssembly file from a Python program, leaving out all code it does not use"
+readme = "README.md"
+# The bundled bytecode only runs on the same minor version of Python.
+requires-python = "==3.14.*"
+dependencies = ["hypothesis>=6.179"]
+
+[project.optional-dependencies]
+matplotlib = [
+    "cppy", "cython>=3.1", "matplotlib==3.11.2", "contourpy==1.4.0", "kiwisolver==1.5.1", "meson>=1.5",
+    "meson-python", "ninja", "numpy==2.6.0", "pillow==12.2.0", "pybind11>=3.1", "setuptools-scm",
+]
+scipy = [
+    "cython>=3.1", "meson>=1.5", "meson-python", "ninja", "numpy==2.6.0", "pybind11>=3.1", "scipy==1.18.1",
+]
+sklearn = [
+    "cython>=3.1", "meson>=1.5", "meson-python", "ninja", "numpy==2.6.0", "pybind11>=3.1",
+    "scikit-learn==1.10.0", "scipy==1.18.1",
+]
+cv2 = [
+    "cmake", "cython>=3.1", "ninja", "numpy==2.6.0", "opencv-python-headless==5.1.0.*",
+]
+pandas = [
+    "cython>=3.1", "meson>=1.5", "meson-python", "ninja", "numpy==2.6.0", "pandas==3.1.2", "versioneer[toml]",
+]
+PIL = ["pillow==12.2.0"]
+numpy = ["cython>=3.1", "meson>=1.5", "ninja", "numpy==2.6.0"]
+
+[project.scripts]
+wasm-pyshake = "wasm_pyshake.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pillow==12.2.0",
+    "pytest>=9",
+    "pytest-xdist>=3.9.0",
+    "typer>=0.35.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow' -n auto"
+markers = ["slow: builds WebAssembly; run with -m slow and WASM_PYSHAKE_WORK set"]
+filterwarnings = ["ignore:This process .* is multi-threaded:DeprecationWarning"]
